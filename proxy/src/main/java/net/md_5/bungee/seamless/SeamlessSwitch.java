@@ -40,6 +40,8 @@ public final class SeamlessSwitch
     public static final boolean DEBUG = Boolean.getBoolean( "trycity.seamless.debug" );
     public static final long FREEZE_TIMEOUT_MS = Long.getLong( "trycity.seamless.freezeTimeoutMs", 3000L );
     public static final long GHOST_CLEANUP_DELAY_MS = Long.getLong( "trycity.seamless.ghostDelayMs", 5000L );
+    // Hängt der Zielserver so lange in der abgefangenen Konfiguration oder vor dem Login, geht es zurück in eine Lobby (0 = aus)
+    public static final long SWITCH_TIMEOUT_MS = Long.getLong( "trycity.seamless.switchTimeoutMs", 10000L );
     // Nur Wechsel zwischen Servern, deren Name hierauf passt (beide Seiten)
     private static final Pattern SERVERS = Pattern.compile( System.getProperty( "trycity.seamless.servers", ".*" ) );
     // Floodgate vergibt Bedrock-Spielern UUIDs mit diesem Anfang

@@ -16,7 +16,12 @@ import net.md_5.bungee.BungeeCord;
 import net.md_5.bungee.BungeeServerInfo;
 import net.md_5.bungee.ServerConnection;
 import net.md_5.bungee.UserConnection;
+import net.md_5.bungee.api.ProxyServer;
+import net.md_5.bungee.api.ServerConnectRequest;
+import net.md_5.bungee.api.chat.TextComponent;
+import net.md_5.bungee.api.config.ServerInfo;
 import net.md_5.bungee.api.event.PluginMessageEvent;
+import net.md_5.bungee.api.event.ServerConnectEvent;
 import net.md_5.bungee.api.score.Objective;
 import net.md_5.bungee.api.score.Score;
 import net.md_5.bungee.api.score.Scoreboard;
@@ -68,6 +73,7 @@ public final class SeamlessState
         IDLE, ABSORBING, FALLBACK, AWAIT_LOGIN, FROZEN;
     }
     //
+    private static final String STUCK_MESSAGE = "§c§lVerbindung §8» §7Der Server antwortet gerade nicht, du kommst zurück in die Lobby.";
     private final UserConnection con;
     private boolean active;
     private Phase phase = Phase.IDLE;
@@ -86,6 +92,10 @@ public final class SeamlessState
     private final Set<UUID> answeredPacks = new HashSet<>();
     private String fallbackReason;
     private boolean fallbackAckPending;
+    // Für die Zeitgrenze: woher der Spieler kam und wie weit die Konfiguration des Zielservers kam
+    private String origin;
+    private int lastConfigPacket;
+    private boolean knownPacksAsked;
     // Was der Client gerade sieht
     private final Set<Integer> entities = new HashSet<>();
     private final Set<Long> chunks = new HashSet<>();
@@ -197,6 +207,9 @@ public final class SeamlessState
         answeredPacks.clear();
         fallbackReason = null;
         fallbackAckPending = false;
+        origin = current.getInfo().getName();
+        lastConfigPacket = -1;
+        knownPacksAsked = false;
         SeamlessSwitch.debug( con, "versuche nahtlosen Wechsel nach " + targetInfo.getName() );
         return true;
     }
@@ -217,6 +230,7 @@ public final class SeamlessState
     {
         target = server;
         UpstreamBridge.configureBackend( con );
+        scheduleSwitchTimeout();
     }
 
     public boolean absorbing(ServerConnection server)
@@ -239,6 +253,7 @@ public final class SeamlessState
         int id = DefinedPacket.readVarInt( buf );
         if ( packet.protocol == Protocol.CONFIGURATION )
         {
+            lastConfigPacket = id;
             switch ( id )
             {
                 case Ids.CFG_PING:
@@ -301,6 +316,7 @@ public final class SeamlessState
     // DownstreamBridge.handle(KnownPacks) während ABSORBING
     public void absorbKnownPacks(KnownPacks knownPacks)
     {
+        knownPacksAsked = true;
         digestKnownPacks( knownPacks );
         buffered.add( knownPacks );
     }
@@ -1227,6 +1243,69 @@ public final class SeamlessState
         {
             reset( "Server getrennt" );
         }
+    }
+
+    /*
+     * Solange der Proxy die Konfiguration abfängt oder auf den Login wartet, ist der alte Server
+     * schon getrennt und der Client steht in einer eingefrorenen Kopie der alten Welt: seine
+     * Eingaben verwirft der Proxy, auch Befehle wie /lobby. Hängt der Zielserver dabei, käme der
+     * Spieler sonst erst durch den Timeout des Clients frei (Live-Log 02.11.2026, zweimal Duels-1).
+     */
+    private void scheduleSwitchTimeout()
+    {
+        if ( SeamlessSwitch.SWITCH_TIMEOUT_MS <= 0 )
+        {
+            return;
+        }
+        final int attempt = generation;
+        con.getCh().getHandle().eventLoop().schedule( () ->
+        {
+            if ( generation == attempt && ( phase == Phase.ABSORBING || phase == Phase.AWAIT_LOGIN ) )
+            {
+                abortStuckSwitch();
+            }
+        }, SeamlessSwitch.SWITCH_TIMEOUT_MS, TimeUnit.MILLISECONDS );
+    }
+
+    private void abortStuckSwitch()
+    {
+        ServerConnection stuck = target;
+        // Vor dem Zurücksetzen festhalten, danach sind Puffer und Phase weg
+        String where = phase == Phase.AWAIT_LOGIN ? "vor dem Login" : "in der Konfiguration (" + buffered.size() + " Pakete, zuletzt Nr. " + lastConfigPacket
+                + ", KnownPacks " + ( !knownPacksAsked ? "nicht angefragt" : answeredKnownPacks ? "beantwortet" : "unbeantwortet" ) + ")";
+        reset( "Zielserver hängt" );
+        if ( stuck == null || con.getCh().isClosed() )
+        {
+            return;
+        }
+        SeamlessSwitch.info( con, stuck.getInfo().getName() + " hängt " + where + " seit " + SeamlessSwitch.SWITCH_TIMEOUT_MS + " ms, zurück in eine Lobby" );
+        // Pakete des hängenden Servers ab jetzt verwerfen. Getrennt wird er erst im cutThrough zur Lobby:
+        // Schlösse der Kanal, solange er noch con.getServer() ist, hielte der HoldGuard des Proxy-Plugins
+        // den Spieler bei SMP- und Lobby-Zielen fest, statt ihn gehen zu lassen.
+        stuck.setObsolete( true );
+
+        ServerInfo back = ( origin == null ) ? null : ProxyServer.getInstance().getServerInfo( origin );
+        if ( back == null )
+        {
+            back = con.updateAndGetNextServer( stuck.getInfo() );
+        }
+        if ( back == null )
+        {
+            con.disconnect( BungeeCord.getInstance().getTranslation( "lost_connection" ) );
+            return;
+        }
+        con.sendMessage( TextComponent.fromLegacy( STUCK_MESSAGE ) );
+        // Wie bei einem abgestürzten Server: CloudNet tauscht das Ziel gegen eine freie Lobby.
+        // dimensionChange: scheitert die Verbindung, trennt BungeeCord den Spieler, statt nur zu schreiben
+        con.setDimensionChange( true );
+        con.connect( ServerConnectRequest.builder().target( back ).reason( ServerConnectEvent.Reason.SERVER_DOWN_REDIRECT ).callback( (result, error) ->
+        {
+            // Abgelehnt, etwa vom RestartConnectGuard ohne freie Lobby: lieber trennen als eingefroren stehen lassen
+            if ( result == ServerConnectRequest.Result.EVENT_CANCEL && con.getServer() == stuck && !con.getCh().isClosing() )
+            {
+                con.disconnect( BungeeCord.getInstance().getTranslation( "lost_connection" ) );
+            }
+        } ).build() );
     }
 
     /*========================================================================*/
