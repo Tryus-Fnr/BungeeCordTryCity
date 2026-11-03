@@ -571,7 +571,13 @@ public final class SeamlessState
      */
     private void replayClientMessages()
     {
-        for ( Map.Entry<String, byte[]> message : replayMessages.entrySet() )
+        // Kopie: der Client-Thread kann während des Nachreichens eine neue Nachricht merken
+        List<Map.Entry<String, byte[]>> messages;
+        synchronized ( replayMessages )
+        {
+            messages = new ArrayList<>( replayMessages.entrySet() );
+        }
+        for ( Map.Entry<String, byte[]> message : messages )
         {
             PluginMessageEvent event = new PluginMessageEvent( con, target, message.getKey(), message.getValue().clone() );
             SeamlessSwitch.REPLAYING.set( Boolean.TRUE );
@@ -822,7 +828,11 @@ public final class SeamlessState
     {
         if ( active && SeamlessSwitch.isReplayChannel( tag ) )
         {
-            replayMessages.put( tag, data.clone() );
+            // Je Kanal nur die letzte Nachricht: nichts staut sich, nachgereicht wird der aktuelle Stand
+            synchronized ( replayMessages )
+            {
+                replayMessages.put( tag, data.clone() );
+            }
         }
     }
 
