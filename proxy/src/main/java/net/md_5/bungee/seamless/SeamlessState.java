@@ -574,7 +574,15 @@ public final class SeamlessState
         for ( Map.Entry<String, byte[]> message : replayMessages.entrySet() )
         {
             PluginMessageEvent event = new PluginMessageEvent( con, target, message.getKey(), message.getValue().clone() );
-            if ( !BungeeCord.getInstance().getPluginManager().callEvent( event ).isCancelled() )
+            SeamlessSwitch.REPLAYING.set( Boolean.TRUE );
+            try
+            {
+                BungeeCord.getInstance().getPluginManager().callEvent( event );
+            } finally
+            {
+                SeamlessSwitch.REPLAYING.remove();
+            }
+            if ( !event.isCancelled() )
             {
                 target.unsafe().sendPacket( new PluginMessage( message.getKey(), message.getValue().clone(), false ) );
                 SeamlessSwitch.debug( con, "nachgereicht: " + message.getKey() );

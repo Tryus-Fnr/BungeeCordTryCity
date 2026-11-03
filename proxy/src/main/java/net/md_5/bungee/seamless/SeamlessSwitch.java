@@ -47,7 +47,11 @@ public final class SeamlessSwitch
     // Floodgate vergibt Bedrock-Spielern UUIDs mit diesem Anfang
     private static final String FLOODGATE_PREFIX = "00000000-0000-0000-0009";
     // Nachrichten, die der Client nur beim Welt-Join schickt; nach einem nahtlosen Wechsel reicht der Proxy sie nach
-    private static final Set<String> REPLAY_CHANNELS = new HashSet<>( Arrays.asList( System.getProperty( "trycity.seamless.replayChannels", "voicechat:request_secret" ).split( "," ) ) );
+    // update_state trägt "Sprachchat aus"; ohne ihn hielte der neue Server einen abgeschalteten Spieler für eingeschaltet
+    private static final Set<String> REPLAY_CHANNELS = new HashSet<>( Arrays.asList( System.getProperty( "trycity.seamless.replayChannels", "voicechat:request_secret,voicechat:update_state" ).split( "," ) ) );
+    // Gesetzt, solange der Proxy Client-Nachrichten nachreicht. Die Voice-Brücke im Proxy-Plugin fragt das per
+    // Reflection ab: ein nachgereichtes request_secret heißt, der Client ist noch mit dem Sprachchat verbunden.
+    static final ThreadLocal<Boolean> REPLAYING = new ThreadLocal<>();
     // Fingerabdruck der Registries je Zielserver (und Pack-Antwort des Clients) aus der letzten Konfiguration dort.
     // Schlüssel ist das ServerInfo-Objekt selbst (Identität, schwach gehalten), nicht der Name: CloudNet legt beim
     // Start eines Dienstes ein neues an. Ein Stand von vor dem Neustart (z. B. vor einem neuen Datapack) verfällt
@@ -68,6 +72,12 @@ public final class SeamlessSwitch
     public static boolean isReplayChannel(String tag)
     {
         return REPLAY_CHANNELS.contains( tag );
+    }
+
+    // true nur im PluginMessageEvent einer nachgereichten Client-Nachricht (gleicher Thread)
+    public static boolean isReplaying()
+    {
+        return REPLAYING.get() != null;
     }
 
     static void rememberFingerprint(ServerInfo server, int protocolVersion, byte[] knownPacksReply, ConfigFingerprint fingerprint)
