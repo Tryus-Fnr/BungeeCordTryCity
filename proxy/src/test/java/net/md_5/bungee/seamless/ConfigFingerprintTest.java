@@ -14,11 +14,18 @@ import org.junit.jupiter.api.Test;
 public class ConfigFingerprintTest
 {
 
+    private static final int P = ProtocolConstants.MINECRAFT_26_1;
+
     // update_tags mit einer Registry; tags = abwechselnd Name und ID
     private static ByteBuf tags(String registry, Object... tags)
     {
+        return tagsWithId( Ids.CFG_UPDATE_TAGS, registry, tags );
+    }
+
+    private static ByteBuf tagsWithId(int packetId, String registry, Object... tags)
+    {
         ByteBuf buf = Unpooled.buffer();
-        DefinedPacket.writeVarInt( Ids.CFG_UPDATE_TAGS, buf );
+        DefinedPacket.writeVarInt( packetId, buf );
         DefinedPacket.writeVarInt( 1, buf );
         DefinedPacket.writeString( registry, buf );
         DefinedPacket.writeVarInt( tags.length / 2, buf );
@@ -96,9 +103,9 @@ public class ConfigFingerprintTest
     public void tagOrderDoesNotMatter()
     {
         ConfigFingerprint a = new ConfigFingerprint();
-        a.addPacket( tags( "minecraft:block", "minecraft:logs", 5, "minecraft:leaves", 7 ) );
+        a.addPacket( tags( "minecraft:block", "minecraft:logs", 5, "minecraft:leaves", 7 ), P );
         ConfigFingerprint b = new ConfigFingerprint();
-        b.addPacket( tags( "minecraft:block", "minecraft:leaves", 7, "minecraft:logs", 5 ) );
+        b.addPacket( tags( "minecraft:block", "minecraft:leaves", 7, "minecraft:logs", 5 ), P );
         assertTrue( a.sameAs( b ) );
         assertEquals( "keine Teile verschieden", a.describeDifference( b ) );
     }
@@ -107,9 +114,9 @@ public class ConfigFingerprintTest
     public void compoundKeyOrderDoesNotMatter()
     {
         ConfigFingerprint a = new ConfigFingerprint();
-        a.addPacket( biomes( false, 100, false, 1, 2 ) );
+        a.addPacket( biomes( false, 100, false, 1, 2 ), P );
         ConfigFingerprint b = new ConfigFingerprint();
-        b.addPacket( biomes( false, 100, true, 1, 2 ) );
+        b.addPacket( biomes( false, 100, true, 1, 2 ), P );
         assertTrue( a.sameAs( b ) );
     }
 
@@ -117,9 +124,9 @@ public class ConfigFingerprintTest
     public void listOrderMatters()
     {
         ConfigFingerprint a = new ConfigFingerprint();
-        a.addPacket( biomes( false, 100, false, 1, 2 ) );
+        a.addPacket( biomes( false, 100, false, 1, 2 ), P );
         ConfigFingerprint b = new ConfigFingerprint();
-        b.addPacket( biomes( false, 100, false, 2, 1 ) );
+        b.addPacket( biomes( false, 100, false, 2, 1 ), P );
         assertFalse( a.sameAs( b ) );
         assertEquals( "registry minecraft:worldgen/biome (tryus:herbst)", a.describeDifference( b ) );
     }
@@ -129,9 +136,9 @@ public class ConfigFingerprintTest
     {
         // Die Reihenfolge legt die Biom-IDs in den Chunks fest
         ConfigFingerprint a = new ConfigFingerprint();
-        a.addPacket( biomes( false, 100, false ) );
+        a.addPacket( biomes( false, 100, false ), P );
         ConfigFingerprint b = new ConfigFingerprint();
-        b.addPacket( biomes( true, 100, false ) );
+        b.addPacket( biomes( true, 100, false ), P );
         assertFalse( a.sameAs( b ) );
         assertEquals( "registry minecraft:worldgen/biome (Reihenfolge der Einträge anders)", a.describeDifference( b ) );
     }
@@ -140,11 +147,24 @@ public class ConfigFingerprintTest
     public void differentContentIsNamed()
     {
         ConfigFingerprint a = new ConfigFingerprint();
-        a.addPacket( biomes( false, 100, false ) );
+        a.addPacket( biomes( false, 100, false ), P );
         ConfigFingerprint b = new ConfigFingerprint();
-        b.addPacket( biomes( false, 200, true ) );
+        b.addPacket( biomes( false, 200, true ), P );
         assertFalse( a.sameAs( b ) );
         assertEquals( "registry minecraft:worldgen/biome (tryus:herbst)", a.describeDifference( b ) );
+    }
+
+    @Test
+    public void tagsAreReadIn26x3()
+    {
+        // update_tags ist in 26.3 Nummer 14 (post_effects kam als 10 dazu); die Reihenfolge darf dann nicht zählen
+        int p26x3 = ProtocolConstants.MINECRAFT_26_3;
+        assertEquals( 14, Ids.configWire( p26x3, Ids.CFG_UPDATE_TAGS ) );
+        ConfigFingerprint a = new ConfigFingerprint();
+        a.addPacket( tagsWithId( 14, "minecraft:block", "minecraft:logs", 5, "minecraft:leaves", 7 ), p26x3 );
+        ConfigFingerprint b = new ConfigFingerprint();
+        b.addPacket( tagsWithId( 14, "minecraft:block", "minecraft:leaves", 7, "minecraft:logs", 5 ), p26x3 );
+        assertTrue( a.sameAs( b ) );
     }
 
     @Test
@@ -155,9 +175,9 @@ public class ConfigFingerprintTest
         DefinedPacket.writeString( "minecraft:worldgen/biome", broken );
         DefinedPacket.writeVarInt( 5, broken ); // mehr Einträge angekündigt als da sind
         ConfigFingerprint a = new ConfigFingerprint();
-        a.addPacket( broken );
+        a.addPacket( broken, P );
         ConfigFingerprint b = new ConfigFingerprint();
-        b.addPacket( broken );
+        b.addPacket( broken, P );
         assertTrue( a.sameAs( b ) );
         assertEquals( "keine Teile verschieden", a.describeDifference( b ) );
     }
@@ -166,9 +186,9 @@ public class ConfigFingerprintTest
     public void differentTagsAreNamed()
     {
         ConfigFingerprint a = new ConfigFingerprint();
-        a.addPacket( tags( "minecraft:block", "minecraft:logs", 5, "minecraft:leaves", 7 ) );
+        a.addPacket( tags( "minecraft:block", "minecraft:logs", 5, "minecraft:leaves", 7 ), P );
         ConfigFingerprint b = new ConfigFingerprint();
-        b.addPacket( tags( "minecraft:block", "minecraft:mineable", 3, "minecraft:leaves", 8, "minecraft:logs", 5 ) );
+        b.addPacket( tags( "minecraft:block", "minecraft:mineable", 3, "minecraft:leaves", 8, "minecraft:logs", 5 ), P );
         assertFalse( a.sameAs( b ) );
         assertEquals( "tags minecraft:block (minecraft:leaves, minecraft:mineable fehlt hier)", a.describeDifference( b ) );
         assertEquals( "tags minecraft:block (minecraft:leaves, minecraft:mineable nur hier)", b.describeDifference( a ) );

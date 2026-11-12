@@ -100,10 +100,11 @@ public final class SeamlessSwitch
         return protocolVersion + ":" + Arrays.hashCode( knownPacksReply );
     }
 
-    // Nur für diese Protokollfassungen sind die Paketnummern unten geprüft (26.1.x und 26.2)
+    // Nur für diese Protokollfassungen sind die Paketnummern unten geprüft (26.1.x, 26.2, 26.3)
     public static boolean supportsVersion(int protocolVersion)
     {
-        return protocolVersion == ProtocolConstants.MINECRAFT_26_1 || protocolVersion == ProtocolConstants.MINECRAFT_26_2;
+        return protocolVersion == ProtocolConstants.MINECRAFT_26_1 || protocolVersion == ProtocolConstants.MINECRAFT_26_2
+                || protocolVersion == ProtocolConstants.MINECRAFT_26_3;
     }
 
     public static boolean serverAllowed(String name)
@@ -238,6 +239,12 @@ public final class SeamlessSwitch
      * Reihenfolge in GameProtocols/ConfigurationProtocols, Metadaten-Serializer und
      * -Indizes stimmen in beiden Client-Jars überein. Nur die Entity-Typen verschieben
      * sich, siehe {@link #entityType}.
+     *
+     * Ab 777 (26.3) verschieben sich auch die Paketnummern. Die Konstanten hier bleiben
+     * die von 26.1/26.2 ("Grundnummer"): gelesene Nummern laufen durch die *Base-Methoden,
+     * geschriebene durch die *Wire-Methoden. Pakete, die es erst ab 26.3 gibt, haben
+     * Grundnummern ab 200. Paketformate, Metadaten-Serializer und -Indizes sind in
+     * 26.3 gleich geblieben (Client-Jars 26.2/26.3 verglichen); DYE_COLOR kam hinten dazu.
      */
     public static final class Ids
     {
@@ -246,18 +253,179 @@ public final class SeamlessSwitch
         {
         }
 
-        // 26.2 fügt sulfur_cube als Entity-Typ 131 ein, alle Typen ab dort rücken um eins weiter
-        private static final int SULFUR_CUBE_26_2 = 131;
+        // Neue Entity-Typen, ab denen alle späteren weiterrücken (Nummern in 26.1-Zählung = erster verschobener Typ)
+        // 26.2: sulfur_cube vor tadpole
+        private static final int TADPOLE_26_1 = 130;
+        // 26.3: cushion vor dark_oak_boat, poplar_boat und poplar_chest_boat vor splash_potion
+        private static final int DARK_OAK_BOAT_26_1 = 33;
+        private static final int SPLASH_POTION_26_1 = 105;
 
         // Entity-Typ-ID aus 26.1 (Konstanten unten) in die des Client-Protokolls umrechnen
         public static int entityType(int type26x1, int protocol)
         {
-            if ( protocol >= ProtocolConstants.MINECRAFT_26_2 && type26x1 >= SULFUR_CUBE_26_2 )
+            int type = type26x1;
+            if ( protocol >= ProtocolConstants.MINECRAFT_26_3 )
             {
-                return type26x1 + 1;
+                if ( type26x1 >= DARK_OAK_BOAT_26_1 )
+                {
+                    type++;
+                }
+                if ( type26x1 >= SPLASH_POTION_26_1 )
+                {
+                    type += 2;
+                }
             }
-            return type26x1;
+            if ( protocol >= ProtocolConstants.MINECRAFT_26_2 && type26x1 >= TADPOLE_26_1 )
+            {
+                type++;
+            }
+            return type;
         }
+
+        /*====================================================================*/
+        // Paketnummern je Client-Fassung
+
+        private static final class Table
+        {
+
+            // Index = Nummer auf der Leitung -> Grundnummer (-1 = unbekannt)
+            private final int[] toBase;
+            // Index = Grundnummer -> Nummer auf der Leitung (-1 = gibt es in dieser Fassung nicht)
+            private final int[] toWire;
+
+            private Table(int[] toBase, int[] toWire)
+            {
+                this.toBase = toBase;
+                this.toWire = toWire;
+            }
+
+            private int base(int wireId)
+            {
+                return wireId >= 0 && wireId < toBase.length ? toBase[wireId] : -1;
+            }
+
+            private int wire(int baseId)
+            {
+                return baseId >= 0 && baseId < toWire.length ? toWire[baseId] : -1;
+            }
+        }
+
+        /*
+         * baseCount = Anzahl Pakete in 26.1/26.2; added = {Nummer in der neuen Fassung, Grundnummer},
+         * nach Nummer sortiert; removed = Grundnummern, die es nicht mehr gibt. Alle anderen Pakete
+         * behalten ihre Reihenfolge und rücken entsprechend nach.
+         */
+        private static Table table(int baseCount, int[][] added, int... removed)
+        {
+            int wireCount = baseCount - removed.length + added.length;
+            int[] toBase = new int[ wireCount ];
+            int[] toWire = new int[ 256 ];
+            Arrays.fill( toWire, -1 );
+            int base = 0;
+            int next = 0;
+            for ( int wire = 0; wire < wireCount; wire++ )
+            {
+                if ( next < added.length && added[next][0] == wire )
+                {
+                    toBase[wire] = added[next][1];
+                    toWire[added[next][1]] = wire;
+                    next++;
+                    continue;
+                }
+                while ( contains( removed, base ) )
+                {
+                    base++;
+                }
+                toBase[wire] = base;
+                toWire[base] = wire;
+                base++;
+            }
+            return new Table( toBase, toWire );
+        }
+
+        private static boolean contains(int[] values, int value)
+        {
+            for ( int v : values )
+            {
+                if ( v == value )
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Erst ab 26.3: PLAY, Server -> Client
+        public static final int ADD_TRANSIENT_BLOCK = 200;
+        public static final int POST_EFFECTS = 201;
+        public static final int SWING_ANIMATION = 202;
+        // Erst ab 26.3: PLAY, Client -> Server (ersetzt SB_SWING)
+        public static final int SB_PUNCH = 200;
+        // Erst ab 26.3: CONFIGURATION, Server -> Client
+        public static final int CFG_POST_EFFECTS = 200;
+        // Bis 26.2: PLAY, Client -> Server
+        public static final int SB_SWING = 63;
+
+        // 26.3 gegen 26.2, aus GameProtocols/ConfigurationProtocols beider Client-Jars.
+        // Konfiguration Client -> Server ist unverändert.
+        private static final Table PLAY_CLIENTBOUND_26_3 = table( 141, new int[][]
+        {
+            {
+                37, ADD_TRANSIENT_BLOCK
+            },
+            {
+                83, POST_EFFECTS
+            },
+            {
+                123, SWING_ANIMATION
+            }
+        } );
+        private static final Table PLAY_SERVERBOUND_26_3 = table( 69, new int[][]
+        {
+            {
+                46, SB_PUNCH
+            }
+        }, SB_SWING );
+        private static final Table CONFIG_CLIENTBOUND_26_3 = table( 20, new int[][]
+        {
+            {
+                10, CFG_POST_EFFECTS
+            }
+        } );
+
+        // PLAY, Server -> Client
+        public static int clientboundBase(int protocol, int wireId)
+        {
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_CLIENTBOUND_26_3.base( wireId ) : wireId;
+        }
+
+        public static int clientboundWire(int protocol, int baseId)
+        {
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_CLIENTBOUND_26_3.wire( baseId ) : baseId;
+        }
+
+        // PLAY, Client -> Server
+        public static int serverboundBase(int protocol, int wireId)
+        {
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_SERVERBOUND_26_3.base( wireId ) : wireId;
+        }
+
+        public static int serverboundWire(int protocol, int baseId)
+        {
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_SERVERBOUND_26_3.wire( baseId ) : baseId;
+        }
+
+        // CONFIGURATION, Server -> Client
+        public static int configBase(int protocol, int wireId)
+        {
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? CONFIG_CLIENTBOUND_26_3.base( wireId ) : wireId;
+        }
+
+        public static int configWire(int protocol, int baseId)
+        {
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? CONFIG_CLIENTBOUND_26_3.wire( baseId ) : baseId;
+        }
+
         // PLAY, Server -> Client
         public static final int ADD_ENTITY = 1;
         public static final int ANIMATE = 2;

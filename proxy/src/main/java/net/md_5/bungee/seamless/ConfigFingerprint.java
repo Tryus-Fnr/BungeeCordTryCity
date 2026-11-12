@@ -56,15 +56,15 @@ final class ConfigFingerprint
         }
     }
 
-    // Rohes Konfig-Paket (mit Paketnummer)
-    void addPacket(ByteBuf packet)
+    // Rohes Konfig-Paket (mit Paketnummer); protocol = Protokoll des Clients
+    void addPacket(ByteBuf packet, int protocol)
     {
         total = null;
         ByteBuf buf = packet.duplicate();
         int id = DefinedPacket.readVarInt( buf );
         try
         {
-            switch ( id )
+            switch ( Ids.configBase( protocol, id ) )
             {
                 case Ids.CFG_REGISTRY_DATA:
                     addRegistry( buf );

@@ -15,8 +15,9 @@ import net.md_5.bungee.seamless.SeamlessSwitch.Ids;
  * Client -> Server umgekehrt. Trägt ein anderes Wesen zufällig die jeweils
  * andere Nummer, wird getauscht, damit nichts doppelt belegt ist.
  *
- * Nur Protokoll 775. Pakete werden nicht im Ort verändert, sondern bei Bedarf
- * neu zusammengesetzt; ohne Treffer kommt null zurück.
+ * Paketnummern laufen über {@link Ids} (Grundnummer je Client-Fassung). Pakete
+ * werden nicht im Ort verändert, sondern bei Bedarf neu zusammengesetzt; ohne
+ * Treffer kommt null zurück.
  */
 final class EntityIdRewriter
 {
@@ -172,7 +173,7 @@ final class EntityIdRewriter
             Ids.ROTATE_HEAD, Ids.SET_CAMERA, Ids.SET_ENTITY_DATA, Ids.SET_ENTITY_MOTION, Ids.SET_EQUIPMENT,
             Ids.TELEPORT_ENTITY, Ids.UPDATE_ATTRIBUTES, Ids.UPDATE_MOB_EFFECT, Ids.PROJECTILE_POWER, Ids.ENTITY_EVENT,
             Ids.SET_ENTITY_LINK, Ids.ADD_ENTITY, Ids.DAMAGE_EVENT, Ids.SET_PASSENGERS, Ids.REMOVE_ENTITIES,
-            Ids.TAKE_ITEM_ENTITY, Ids.SOUND_ENTITY, Ids.PLAYER_LOOK_AT
+            Ids.TAKE_ITEM_ENTITY, Ids.SOUND_ENTITY, Ids.PLAYER_LOOK_AT, Ids.SWING_ANIMATION
         };
         for ( int id : clientbound )
         {
@@ -188,16 +189,20 @@ final class EntityIdRewriter
         }
     }
 
-    private static boolean contains(boolean[] table, ByteBuf packet)
+    private static boolean contains(boolean[] table, int id)
     {
-        int id = SeamlessSwitch.peekPacketId( packet );
         return id >= 0 && id < table.length && table[id];
     }
 
-    // Server -> Client: serverId wird zu clientId; protocol = Protokoll des Clients (für Entity-Typen)
+    // Server -> Client: serverId wird zu clientId; protocol = Protokoll des Clients (Paketnummern, Entity-Typen)
     static ByteBuf rewriteClientbound(ByteBuf packet, int serverId, int clientId, int protocol)
     {
-        if ( serverId == clientId || !contains( CLIENTBOUND, packet ) )
+        if ( serverId == clientId )
+        {
+            return null;
+        }
+        int id = Ids.clientboundBase( protocol, SeamlessSwitch.peekPacketId( packet ) );
+        if ( !contains( CLIENTBOUND, id ) )
         {
             return null;
         }
@@ -205,10 +210,11 @@ final class EntityIdRewriter
         List<Edit> edits = new ArrayList<>( 2 );
         try
         {
-            int id = DefinedPacket.readVarInt( buf );
+            DefinedPacket.readVarInt( buf );
             switch ( id )
             {
                 case Ids.ANIMATE:
+                case Ids.SWING_ANIMATION:
                 case Ids.BLOCK_DESTRUCTION:
                 case Ids.ENTITY_POSITION_SYNC:
                 case Ids.HURT_ANIMATION:
@@ -279,9 +285,14 @@ final class EntityIdRewriter
     }
 
     // Client -> Server: clientId wird zu serverId
-    static ByteBuf rewriteServerbound(ByteBuf packet, int clientId, int serverId)
+    static ByteBuf rewriteServerbound(ByteBuf packet, int clientId, int serverId, int protocol)
     {
-        if ( serverId == clientId || !contains( SERVERBOUND, packet ) )
+        if ( serverId == clientId )
+        {
+            return null;
+        }
+        int id = Ids.serverboundBase( protocol, SeamlessSwitch.peekPacketId( packet ) );
+        if ( !contains( SERVERBOUND, id ) )
         {
             return null;
         }
@@ -289,7 +300,7 @@ final class EntityIdRewriter
         List<Edit> edits = new ArrayList<>( 1 );
         try
         {
-            int id = DefinedPacket.readVarInt( buf );
+            DefinedPacket.readVarInt( buf );
             switch ( id )
             {
                 case Ids.SB_ATTACK:

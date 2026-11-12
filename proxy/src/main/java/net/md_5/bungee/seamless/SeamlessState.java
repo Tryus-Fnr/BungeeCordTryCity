@@ -225,6 +225,18 @@ public final class SeamlessState
         return con.getPendingConnection().getVersion();
     }
 
+    // Neues PLAY-Paket an den Client, Nummer passend zu seiner Fassung
+    private ByteBuf toClient(int baseId)
+    {
+        return SeamlessSwitch.packet( Ids.clientboundWire( protocol(), baseId ) );
+    }
+
+    // Neues PLAY-Paket ans Backend (spricht über ViaVersion dieselbe Fassung wie der Client)
+    private ByteBuf toServer(int baseId)
+    {
+        return SeamlessSwitch.packet( Ids.serverboundWire( protocol(), baseId ) );
+    }
+
     // Nach dem Umhängen auf die DownstreamBridge: dem Backend wie der Client antworten
     public void startAbsorb(ServerConnection server)
     {
@@ -254,7 +266,8 @@ public final class SeamlessState
         if ( packet.protocol == Protocol.CONFIGURATION )
         {
             lastConfigPacket = id;
-            switch ( id )
+            // Antworten ans Backend: Konfig-Nummern Client -> Server sind in allen Fassungen gleich
+            switch ( Ids.configBase( protocol(), id ) )
             {
                 case Ids.CFG_PING:
                     ByteBuf pong = SeamlessSwitch.packet( Ids.CFG_SB_PONG );
@@ -355,7 +368,7 @@ public final class SeamlessState
                 ByteBuf raw = (ByteBuf) entry;
                 if ( !isPopOfAnsweredPack( raw ) )
                 {
-                    ByteBuf play = configToPlay( raw );
+                    ByteBuf play = configToPlay( raw, protocol() );
                     if ( play != null )
                     {
                         con.getCh().write( play );
@@ -380,7 +393,7 @@ public final class SeamlessState
             return false;
         }
         ByteBuf buf = raw.duplicate();
-        if ( DefinedPacket.readVarInt( buf ) != Ids.CFG_RESOURCE_PACK_POP )
+        if ( Ids.configBase( protocol(), DefinedPacket.readVarInt( buf ) ) != Ids.CFG_RESOURCE_PACK_POP )
         {
             return false;
         }
@@ -388,13 +401,16 @@ public final class SeamlessState
     }
 
     // Konfig-Pakete, die es auch im Spiel gibt, mit der PLAY-Nummer weiterreichen
-    private static ByteBuf configToPlay(ByteBuf raw)
+    static ByteBuf configToPlay(ByteBuf raw, int protocol)
     {
         ByteBuf buf = raw.duplicate();
-        int id = DefinedPacket.readVarInt( buf );
+        int id = Ids.configBase( protocol, DefinedPacket.readVarInt( buf ) );
         int playId;
         switch ( id )
         {
+            case Ids.CFG_POST_EFFECTS:
+                playId = Ids.POST_EFFECTS;
+                break;
             case Ids.CFG_CUSTOM_PAYLOAD:
                 playId = Ids.CUSTOM_PAYLOAD;
                 break;
@@ -416,7 +432,7 @@ public final class SeamlessState
             default:
                 return null;
         }
-        ByteBuf out = SeamlessSwitch.packet( playId );
+        ByteBuf out = SeamlessSwitch.packet( Ids.clientboundWire( protocol, playId ) );
         out.writeBytes( buf );
         return out;
     }
@@ -505,8 +521,8 @@ public final class SeamlessState
         con.unsafe().sendPacket( new GameState( (short) 12, login.isLimitedCrafting() ? 1 : 0 ) );
         untrackWaypoints();
         // Ein offener Dialog des alten Servers hätte tote Knöpfe
-        con.getCh().write( SeamlessSwitch.packet( Ids.CLEAR_DIALOG ) );
-        ByteBuf camera = SeamlessSwitch.packet( Ids.SET_CAMERA );
+        con.getCh().write( toClient( Ids.CLEAR_DIALOG ) );
+        ByteBuf camera = toClient( Ids.SET_CAMERA );
         DefinedPacket.writeVarInt( clientId, camera );
         con.getCh().write( camera );
 
@@ -528,7 +544,7 @@ public final class SeamlessState
             resetOwnEntityData( clientId );
             if ( openContainer >= 0 )
             {
-                ByteBuf close = SeamlessSwitch.packet( Ids.CONTAINER_CLOSE );
+                ByteBuf close = toClient( Ids.CONTAINER_CLOSE );
                 DefinedPacket.writeVarInt( openContainer, close );
                 con.getCh().write( close );
                 openContainer = -1;
@@ -548,7 +564,7 @@ public final class SeamlessState
         }
 
         con.unsafe().sendPacket( new ViewDistance( login.getViewDistance() ) );
-        ByteBuf simulation = SeamlessSwitch.packet( Ids.SET_SIMULATION_DISTANCE );
+        ByteBuf simulation = toClient( Ids.SET_SIMULATION_DISTANCE );
         DefinedPacket.writeVarInt( login.getSimulationDistance(), simulation );
         con.getCh().write( simulation );
         con.setDimension( login.getDimension() );
@@ -620,7 +636,7 @@ public final class SeamlessState
         entities.remove( clientId );
         if ( !entities.isEmpty() )
         {
-            ByteBuf remove = SeamlessSwitch.packet( Ids.REMOVE_ENTITIES );
+            ByteBuf remove = toClient( Ids.REMOVE_ENTITIES );
             DefinedPacket.writeVarInt( entities.size(), remove );
             for ( int id : entities )
             {
@@ -636,7 +652,7 @@ public final class SeamlessState
     // Leben (9), Haupthand (15) und Skin-Teile (16) bleiben, die kommen ohnehin neu.
     private void resetOwnEntityData(int clientId)
     {
-        ByteBuf data = SeamlessSwitch.packet( Ids.SET_ENTITY_DATA );
+        ByteBuf data = toClient( Ids.SET_ENTITY_DATA );
         DefinedPacket.writeVarInt( clientId, data );
         metaByte( data, 0, 0 ); // Flags: Feuer, Schleichen, Unsichtbar, Leuchten ...
         metaVarInt( data, 1, 1, 300 ); // Luft
@@ -681,7 +697,7 @@ public final class SeamlessState
     {
         for ( int effect : ownEffects )
         {
-            ByteBuf remove = SeamlessSwitch.packet( Ids.REMOVE_MOB_EFFECT );
+            ByteBuf remove = toClient( Ids.REMOVE_MOB_EFFECT );
             DefinedPacket.writeVarInt( clientId, remove );
             DefinedPacket.writeVarInt( effect, remove );
             con.getCh().write( remove );
@@ -698,7 +714,7 @@ public final class SeamlessState
         arrivalKnown = false;
         heldAbilities = null;
         heldGameMode = null;
-        ByteBuf abilities = SeamlessSwitch.packet( Ids.PLAYER_ABILITIES );
+        ByteBuf abilities = toClient( Ids.PLAYER_ABILITIES );
         abilities.writeByte( 0x02 | 0x04 );
         abilities.writeFloat( 0.0F );
         abilities.writeFloat( 0.1F );
@@ -735,7 +751,7 @@ public final class SeamlessState
             abilities = Unpooled.wrappedBuffer( heldAbilities );
         } else
         {
-            abilities = SeamlessSwitch.packet( Ids.PLAYER_ABILITIES );
+            abilities = toClient( Ids.PLAYER_ABILITIES );
             abilities.writeByte( 0 );
             abilities.writeFloat( 0.05F );
             abilities.writeFloat( 0.1F );
@@ -746,7 +762,7 @@ public final class SeamlessState
         // Sonst wartet der Server 60 Ticks, bevor er Bewegungen annimmt
         if ( announceLoaded && target != null && !target.isObsolete() )
         {
-            target.getCh().write( SeamlessSwitch.packet( Ids.SB_PLAYER_LOADED ) );
+            target.getCh().write( toServer( Ids.SB_PLAYER_LOADED ) );
         }
 
         final int releasedGeneration = generation;
@@ -770,7 +786,7 @@ public final class SeamlessState
         {
             if ( !centerKnown || ( Math.abs( SeamlessSwitch.chunkX( key ) - centerX ) <= range && Math.abs( SeamlessSwitch.chunkZ( key ) - centerZ ) <= range ) )
             {
-                ByteBuf forget = SeamlessSwitch.packet( Ids.FORGET_LEVEL_CHUNK );
+                ByteBuf forget = toClient( Ids.FORGET_LEVEL_CHUNK );
                 forget.writeLong( key );
                 con.getCh().write( forget );
                 sent++;
@@ -787,7 +803,7 @@ public final class SeamlessState
     public void observeConfig(PacketWrapper packet)
     {
         ByteBuf buf = packet.buf.duplicate();
-        int id = DefinedPacket.readVarInt( buf );
+        int id = Ids.configBase( protocol(), DefinedPacket.readVarInt( buf ) );
         switch ( id )
         {
             case Ids.CFG_REGISTRY_DATA:
@@ -889,7 +905,7 @@ public final class SeamlessState
 
     private boolean isFireworkData(ByteBuf packet)
     {
-        if ( SeamlessSwitch.peekPacketId( packet ) != Ids.SET_ENTITY_DATA )
+        if ( Ids.clientboundBase( protocol(), SeamlessSwitch.peekPacketId( packet ) ) != Ids.SET_ENTITY_DATA )
         {
             return false;
         }
@@ -919,7 +935,7 @@ public final class SeamlessState
     // false = Paket nicht weiterleiten (wurde gehalten oder schon geschickt)
     private boolean track(PacketWrapper packet)
     {
-        int id = SeamlessSwitch.peekPacketId( packet.buf );
+        int id = Ids.clientboundBase( protocol(), SeamlessSwitch.peekPacketId( packet.buf ) );
         if ( id < 0 || id >= TRACKED.length || !TRACKED[id] )
         {
             return true;
@@ -1074,7 +1090,7 @@ public final class SeamlessState
             ByteBuf old = Unpooled.wrappedBuffer( raw );
             DefinedPacket.readVarInt( old );
             DefinedPacket.readVarInt( old );
-            ByteBuf untrack = SeamlessSwitch.packet( Ids.WAYPOINT );
+            ByteBuf untrack = toClient( Ids.WAYPOINT );
             DefinedPacket.writeVarInt( 1, untrack );
             untrack.writeBytes( old );
             con.getCh().write( untrack );
@@ -1086,7 +1102,7 @@ public final class SeamlessState
     {
         for ( String group : cooldowns )
         {
-            ByteBuf reset = SeamlessSwitch.packet( Ids.COOLDOWN );
+            ByteBuf reset = toClient( Ids.COOLDOWN );
             DefinedPacket.writeString( group, reset );
             DefinedPacket.writeVarInt( 0, reset );
             con.getCh().write( reset );
@@ -1162,12 +1178,14 @@ public final class SeamlessState
             int id = DefinedPacket.readVarInt( buf );
             if ( packet.protocol == Protocol.CONFIGURATION )
             {
+                // Konfig-Nummern Client -> Server sind in allen Fassungen gleich
                 return onServerboundConfig( packet, buf, id );
             }
             if ( packet.protocol != Protocol.GAME )
             {
                 return packet;
             }
+            id = Ids.serverboundBase( protocol(), id );
             if ( phase == Phase.FROZEN && id == Ids.SB_PLAYER_ABILITIES )
             {
                 // Der Schwebe-Flug ist nur geliehen; ein "ich fliege" vom Client wäre für das Anticheat ein Flug-Hack
@@ -1185,7 +1203,7 @@ public final class SeamlessState
             return packet;
         }
 
-        ByteBuf rewritten = EntityIdRewriter.rewriteServerbound( packet.buf, con.getClientEntityId(), con.getServerEntityId() );
+        ByteBuf rewritten = EntityIdRewriter.rewriteServerbound( packet.buf, con.getClientEntityId(), con.getServerEntityId(), protocol() );
         if ( rewritten != null )
         {
             return new PacketWrapper( packet.packet, rewritten, packet.protocol );
@@ -1378,7 +1396,7 @@ public final class SeamlessState
         {
             configDigest = new ConfigFingerprint();
         }
-        configDigest.addPacket( buf );
+        configDigest.addPacket( buf, protocol() );
     }
 
     private void digestKnownPacks(KnownPacks knownPacks)
