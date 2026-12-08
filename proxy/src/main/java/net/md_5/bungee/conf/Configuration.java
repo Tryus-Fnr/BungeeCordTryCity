@@ -16,8 +16,8 @@ import net.md_5.bungee.api.ProxyServer;
 import net.md_5.bungee.api.config.ConfigurationAdapter;
 import net.md_5.bungee.api.config.ListenerInfo;
 import net.md_5.bungee.api.config.ServerInfo;
-import net.md_5.bungee.util.CaseInsensitiveMap;
 import net.md_5.bungee.util.CaseInsensitiveSet;
+import net.md_5.bungee.util.ConcurrentCaseInsensitiveMap;
 
 /**
  * Core configuration for the proxy.
@@ -118,7 +118,8 @@ public class Configuration implements ProxyConfig
 
         if ( servers == null )
         {
-            servers = new CaseInsensitiveMap<>( newServers );
+            // Plugins add and remove servers from their own threads
+            servers = new ConcurrentCaseInsensitiveMap<>( newServers );
         } else
         {
             for ( ServerInfo oldServer : servers.values() )
