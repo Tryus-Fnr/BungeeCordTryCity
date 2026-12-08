@@ -173,7 +173,7 @@ final class EntityIdRewriter
             Ids.ROTATE_HEAD, Ids.SET_CAMERA, Ids.SET_ENTITY_DATA, Ids.SET_ENTITY_MOTION, Ids.SET_EQUIPMENT,
             Ids.TELEPORT_ENTITY, Ids.UPDATE_ATTRIBUTES, Ids.UPDATE_MOB_EFFECT, Ids.PROJECTILE_POWER, Ids.ENTITY_EVENT,
             Ids.SET_ENTITY_LINK, Ids.ADD_ENTITY, Ids.DAMAGE_EVENT, Ids.SET_PASSENGERS, Ids.REMOVE_ENTITIES,
-            Ids.TAKE_ITEM_ENTITY, Ids.SOUND_ENTITY, Ids.PLAYER_LOOK_AT, Ids.SWING_ANIMATION
+            Ids.TAKE_ITEM_ENTITY, Ids.SOUND_ENTITY, Ids.PLAYER_LOOK_AT, Ids.SWING_ANIMATION, Ids.ADD_ENTITY_MOTION
         };
         for ( int id : clientbound )
         {
@@ -233,6 +233,7 @@ final class EntityIdRewriter
                 case Ids.UPDATE_ATTRIBUTES:
                 case Ids.UPDATE_MOB_EFFECT:
                 case Ids.PROJECTILE_POWER:
+                case Ids.ADD_ENTITY_MOTION:
                     varInt( buf, edits, serverId, clientId );
                     break;
                 case Ids.ENTITY_EVENT:

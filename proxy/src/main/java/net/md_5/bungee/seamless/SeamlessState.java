@@ -429,6 +429,9 @@ public final class SeamlessState
             case Ids.CFG_CLEAR_DIALOG:
                 playId = Ids.CLEAR_DIALOG;
                 break;
+            case Ids.CFG_COMMANDS:
+                playId = Ids.COMMANDS;
+                break;
             default:
                 return null;
         }

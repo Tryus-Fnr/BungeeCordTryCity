@@ -100,11 +100,11 @@ public final class SeamlessSwitch
         return protocolVersion + ":" + Arrays.hashCode( knownPacksReply );
     }
 
-    // Nur für diese Protokollfassungen sind die Paketnummern unten geprüft (26.1.x, 26.2, 26.3)
+    // Nur für diese Protokollfassungen sind die Paketnummern unten geprüft (26.1.x, 26.2, 26.3, 26.4)
     public static boolean supportsVersion(int protocolVersion)
     {
         return protocolVersion == ProtocolConstants.MINECRAFT_26_1 || protocolVersion == ProtocolConstants.MINECRAFT_26_2
-                || protocolVersion == ProtocolConstants.MINECRAFT_26_3;
+                || protocolVersion == ProtocolConstants.MINECRAFT_26_3 || protocolVersion == ProtocolConstants.MINECRAFT_26_4;
     }
 
     public static boolean serverAllowed(String name)
@@ -245,6 +245,14 @@ public final class SeamlessSwitch
      * geschriebene durch die *Wire-Methoden. Pakete, die es erst ab 26.3 gibt, haben
      * Grundnummern ab 200. Paketformate, Metadaten-Serializer und -Indizes sind in
      * 26.3 gleich geblieben (Client-Jars 26.2/26.3 verglichen); DYE_COLOR kam hinten dazu.
+     *
+     * 778 (26.4) gegen 26.3, aus GameProtocols/ConfigurationProtocols/EntityTypes von
+     * 26.4-snapshot-10 (Paketnummern gegen die 26.4-Nummern in BungeeCords Protocol
+     * gegengeprüft): Server -> Client neu add_entity_motion (Entity-ID vorn) an Stelle 2,
+     * in der Konfiguration commands hinten dazu. Client -> Server unverändert. Neue
+     * Entity-Typen frostbite und ice_ball (Wurfgeschoss, add_entity-"data" = Werfer).
+     * Formate der hier gelesenen Pakete, Metadaten-Serializer und -Indizes sind gleich;
+     * entity_position_sync hat hinten yHeadRot dazubekommen, die ID steht weiter vorn.
      */
     public static final class Ids
     {
@@ -259,10 +267,21 @@ public final class SeamlessSwitch
         // 26.3: cushion vor dark_oak_boat, poplar_boat und poplar_chest_boat vor splash_potion
         private static final int DARK_OAK_BOAT_26_1 = 33;
         private static final int SPLASH_POTION_26_1 = 105;
+        // 26.4: frostbite vor furnace_minecart, ice_ball vor illusioner
+        private static final int FURNACE_MINECART_26_1 = 56;
+        private static final int ILLUSIONER_26_1 = 68;
 
-        // Entity-Typ-ID aus 26.1 (Konstanten unten) in die des Client-Protokolls umrechnen
+        // Entity-Typen, die es in 26.1 nicht gibt: eigene Grundnummern ab 1000
+        public static final int ICE_BALL = 1000;
+        private static final int ICE_BALL_26_4 = 70;
+
+        // Entity-Typ-ID aus 26.1 (Konstanten unten) in die des Client-Protokolls umrechnen; -1 = gibt es dort nicht
         public static int entityType(int type26x1, int protocol)
         {
+            if ( type26x1 >= 1000 )
+            {
+                return type26x1 == ICE_BALL && protocol >= ProtocolConstants.MINECRAFT_26_4 ? ICE_BALL_26_4 : -1;
+            }
             int type = type26x1;
             if ( protocol >= ProtocolConstants.MINECRAFT_26_3 )
             {
@@ -278,6 +297,17 @@ public final class SeamlessSwitch
             if ( protocol >= ProtocolConstants.MINECRAFT_26_2 && type26x1 >= TADPOLE_26_1 )
             {
                 type++;
+            }
+            if ( protocol >= ProtocolConstants.MINECRAFT_26_4 )
+            {
+                if ( type26x1 >= FURNACE_MINECART_26_1 )
+                {
+                    type++;
+                }
+                if ( type26x1 >= ILLUSIONER_26_1 )
+                {
+                    type++;
+                }
             }
             return type;
         }
@@ -359,10 +389,14 @@ public final class SeamlessSwitch
         public static final int ADD_TRANSIENT_BLOCK = 200;
         public static final int POST_EFFECTS = 201;
         public static final int SWING_ANIMATION = 202;
+        // Erst ab 26.4: PLAY, Server -> Client (Entity-ID vorn)
+        public static final int ADD_ENTITY_MOTION = 203;
         // Erst ab 26.3: PLAY, Client -> Server (ersetzt SB_SWING)
         public static final int SB_PUNCH = 200;
         // Erst ab 26.3: CONFIGURATION, Server -> Client
         public static final int CFG_POST_EFFECTS = 200;
+        // Erst ab 26.4: CONFIGURATION, Server -> Client (gleiches Format wie COMMANDS im Spiel)
+        public static final int CFG_COMMANDS = 201;
         // Bis 26.2: PLAY, Client -> Server
         public static final int SB_SWING = 63;
 
@@ -392,44 +426,105 @@ public final class SeamlessSwitch
                 10, CFG_POST_EFFECTS
             }
         } );
+        // 26.4 gegen 26.3: add_entity_motion an Stelle 2, alles dahinter rückt eins weiter.
+        // Client -> Server wie 26.3; in der Konfiguration kommt commands hinten dazu.
+        private static final Table PLAY_CLIENTBOUND_26_4 = table( 141, new int[][]
+        {
+            {
+                2, ADD_ENTITY_MOTION
+            },
+            {
+                38, ADD_TRANSIENT_BLOCK
+            },
+            {
+                84, POST_EFFECTS
+            },
+            {
+                124, SWING_ANIMATION
+            }
+        } );
+        private static final Table CONFIG_CLIENTBOUND_26_4 = table( 20, new int[][]
+        {
+            {
+                10, CFG_POST_EFFECTS
+            },
+            {
+                21, CFG_COMMANDS
+            }
+        } );
+
+        // null = Nummern wie in 26.1/26.2
+        private static Table playClientbound(int protocol)
+        {
+            if ( protocol >= ProtocolConstants.MINECRAFT_26_4 )
+            {
+                return PLAY_CLIENTBOUND_26_4;
+            }
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_CLIENTBOUND_26_3 : null;
+        }
+
+        private static Table playServerbound(int protocol)
+        {
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_SERVERBOUND_26_3 : null;
+        }
+
+        private static Table configClientbound(int protocol)
+        {
+            if ( protocol >= ProtocolConstants.MINECRAFT_26_4 )
+            {
+                return CONFIG_CLIENTBOUND_26_4;
+            }
+            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? CONFIG_CLIENTBOUND_26_3 : null;
+        }
+
+        private static int base(Table table, int wireId)
+        {
+            return table == null ? wireId : table.base( wireId );
+        }
+
+        private static int wire(Table table, int baseId)
+        {
+            return table == null ? baseId : table.wire( baseId );
+        }
 
         // PLAY, Server -> Client
         public static int clientboundBase(int protocol, int wireId)
         {
-            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_CLIENTBOUND_26_3.base( wireId ) : wireId;
+            return base( playClientbound( protocol ), wireId );
         }
 
         public static int clientboundWire(int protocol, int baseId)
         {
-            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_CLIENTBOUND_26_3.wire( baseId ) : baseId;
+            return wire( playClientbound( protocol ), baseId );
         }
 
         // PLAY, Client -> Server
         public static int serverboundBase(int protocol, int wireId)
         {
-            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_SERVERBOUND_26_3.base( wireId ) : wireId;
+            return base( playServerbound( protocol ), wireId );
         }
 
         public static int serverboundWire(int protocol, int baseId)
         {
-            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? PLAY_SERVERBOUND_26_3.wire( baseId ) : baseId;
+            return wire( playServerbound( protocol ), baseId );
         }
 
         // CONFIGURATION, Server -> Client
         public static int configBase(int protocol, int wireId)
         {
-            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? CONFIG_CLIENTBOUND_26_3.base( wireId ) : wireId;
+            return base( configClientbound( protocol ), wireId );
         }
 
         public static int configWire(int protocol, int baseId)
         {
-            return protocol >= ProtocolConstants.MINECRAFT_26_3 ? CONFIG_CLIENTBOUND_26_3.wire( baseId ) : baseId;
+            return wire( configClientbound( protocol ), baseId );
         }
 
         // PLAY, Server -> Client
         public static final int ADD_ENTITY = 1;
         public static final int ANIMATE = 2;
         public static final int BLOCK_DESTRUCTION = 5;
+        public static final int COMMANDS = 16;
         public static final int CONTAINER_CLOSE = 17;
         public static final int COOLDOWN = 22;
         public static final int CUSTOM_PAYLOAD = 24;
@@ -513,10 +608,11 @@ public final class SeamlessSwitch
         public static final int FIREWORK_ROCKET_TYPE = 53;
         public static final int FIREWORK_ATTACHED_INDEX = 9;
         public static final int SERIALIZER_OPTIONAL_UNSIGNED_INT = 19;
-        // Entity-Typen (Nummern aus 26.1), deren add_entity-"data" die ID des Besitzers trägt
+        // Entity-Typen (Nummern aus 26.1, neue ab 1000), deren add_entity-"data" die ID des Besitzers trägt:
+        // alle Unterklassen von Projectile (in 26.4 gegen die Klassen im Client-Jar geprüft)
         public static final int[] OWNER_DATA_TYPES =
         {
-            6, 123, 135, 39, 120, 44, 48, 105, 106, 52, 118, 37, 147, 143, 18, 79, 113, 53, 156
+            6, 123, 135, 39, 120, 44, 48, 105, 106, 52, 118, 37, 147, 143, 18, 79, 113, 53, 156, ICE_BALL
         };
     }
 }

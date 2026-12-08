@@ -17,6 +17,7 @@ public class EntityIdRewriterTest
     private static final int P = ProtocolConstants.MINECRAFT_26_1;
     private static final int P26X2 = ProtocolConstants.MINECRAFT_26_2;
     private static final int P26X3 = ProtocolConstants.MINECRAFT_26_3;
+    private static final int P26X4 = ProtocolConstants.MINECRAFT_26_4;
 
     private static ByteBuf packet(int id)
     {
@@ -394,5 +395,141 @@ public class EntityIdRewriterTest
         int before = in.readerIndex();
         EntityIdRewriter.rewriteClientbound( in, SERVER, CLIENT, P );
         assertEquals( before, in.readerIndex() );
+    }
+
+    @Test
+    public void entityTypesShiftIn26x4()
+    {
+        // Zahlen aus EntityTypes von 26.4-snapshot-10
+        assertEquals( 32, Ids.entityType( 32, P26X4 ) ); // creeper bleibt
+        assertEquals( 54, Ids.entityType( 53, P26X4 ) ); // firework_rocket wie in 26.3
+        assertEquals( 56, Ids.entityType( 55, P26X4 ) ); // frog bleibt vor frostbite
+        assertEquals( 58, Ids.entityType( 56, P26X4 ) ); // furnace_minecart: frostbite ist in 26.4 die 57
+        assertEquals( 69, Ids.entityType( 67, P26X4 ) ); // husk
+        assertEquals( 71, Ids.entityType( 68, P26X4 ) ); // illusioner: ice_ball ist in 26.4 die 70
+        assertEquals( 110, Ids.entityType( 105, P26X4 ) ); // splash_potion
+        assertEquals( 136, Ids.entityType( 130, P26X4 ) ); // tadpole
+        assertEquals( 162, Ids.entityType( 156, P26X4 ) ); // fishing_bobber
+        assertEquals( 70, Ids.entityType( Ids.ICE_BALL, P26X4 ) );
+        assertEquals( -1, Ids.entityType( Ids.ICE_BALL, P26X3 ) );
+        assertEquals( 57, Ids.entityType( 56, P26X3 ) ); // 26.3 unverändert
+    }
+
+    @Test
+    public void packetIdsIn26x4()
+    {
+        // Stichproben aus GameProtocols/ConfigurationProtocols von 26.4-snapshot-10,
+        // die BungeeCord-Pakete darunter decken sich mit Protocol (26.4)
+        assertEquals( 1, Ids.clientboundWire( P26X4, Ids.ADD_ENTITY ) );
+        assertEquals( 2, Ids.clientboundWire( P26X4, Ids.ADD_ENTITY_MOTION ) );
+        assertEquals( 3, Ids.clientboundWire( P26X4, Ids.ANIMATE ) );
+        assertEquals( 17, Ids.clientboundWire( P26X4, Ids.COMMANDS ) );
+        assertEquals( 38, Ids.clientboundWire( P26X4, Ids.ADD_TRANSIENT_BLOCK ) );
+        assertEquals( 39, Ids.clientboundWire( P26X4, Ids.FORGET_LEVEL_CHUNK ) );
+        assertEquals( 84, Ids.clientboundWire( P26X4, Ids.POST_EFFECTS ) );
+        assertEquals( 85, Ids.clientboundWire( P26X4, Ids.RESPAWN ) );
+        assertEquals( 102, Ids.clientboundWire( P26X4, Ids.SET_ENTITY_DATA ) );
+        assertEquals( 121, Ids.clientboundWire( P26X4, Ids.START_CONFIGURATION ) );
+        assertEquals( 124, Ids.clientboundWire( P26X4, Ids.SWING_ANIMATION ) );
+        assertEquals( 143, Ids.clientboundWire( P26X4, Ids.CLEAR_DIALOG ) );
+        assertEquals( -1, Ids.clientboundWire( P26X3, Ids.ADD_ENTITY_MOTION ) );
+        // Client -> Server wie in 26.3
+        assertEquals( 42, Ids.serverboundWire( P26X4, Ids.SB_PLAYER_COMMAND ) );
+        assertEquals( 44, Ids.serverboundWire( P26X4, Ids.SB_PLAYER_LOADED ) );
+        assertEquals( 46, Ids.serverboundWire( P26X4, Ids.SB_PUNCH ) );
+        assertEquals( 50, Ids.serverboundWire( P26X4, Ids.SB_RESOURCE_PACK ) );
+        // Konfiguration: commands hinten dazu
+        assertEquals( 7, Ids.configWire( P26X4, Ids.CFG_REGISTRY_DATA ) );
+        assertEquals( 10, Ids.configWire( P26X4, Ids.CFG_POST_EFFECTS ) );
+        assertEquals( 18, Ids.configWire( P26X4, Ids.CFG_CLEAR_DIALOG ) );
+        assertEquals( 20, Ids.configWire( P26X4, Ids.CFG_CODE_OF_CONDUCT ) );
+        assertEquals( 21, Ids.configWire( P26X4, Ids.CFG_COMMANDS ) );
+        assertEquals( -1, Ids.configWire( P26X3, Ids.CFG_COMMANDS ) );
+        assertEquals( -1, Ids.configBase( P26X3, 21 ) );
+        for ( int wire = 0; wire < 145; wire++ )
+        {
+            assertEquals( wire, Ids.clientboundWire( P26X4, Ids.clientboundBase( P26X4, wire ) ) );
+        }
+        for ( int wire = 0; wire < 69; wire++ )
+        {
+            assertEquals( wire, Ids.serverboundWire( P26X4, Ids.serverboundBase( P26X4, wire ) ) );
+        }
+        for ( int wire = 0; wire < 22; wire++ )
+        {
+            assertEquals( wire, Ids.configWire( P26X4, Ids.configBase( P26X4, wire ) ) );
+        }
+        assertEquals( -1, Ids.clientboundBase( P26X4, 145 ) );
+        assertTrue( SeamlessSwitch.supportsVersion( P26X4 ) );
+    }
+
+    @Test
+    public void addEntityMotionIn26x4()
+    {
+        // add_entity_motion: Entity-ID, dann Vec3 (LpVec3, 0 = Nullvektor)
+        ByteBuf in = packet( 2 );
+        DefinedPacket.writeVarInt( SERVER, in );
+        in.writeByte( 0 );
+
+        ByteBuf out = EntityIdRewriter.rewriteClientbound( in, SERVER, CLIENT, P26X4 );
+        assertNotNull( out );
+        assertEquals( 2, DefinedPacket.readVarInt( out ) );
+        assertEquals( CLIENT, DefinedPacket.readVarInt( out ) );
+        assertEquals( 0, out.readByte() );
+        assertFalse( out.isReadable() );
+    }
+
+    @Test
+    public void entityDataIn26x4()
+    {
+        ByteBuf in = packet( 102 ); // set_entity_data in 26.4
+        DefinedPacket.writeVarInt( SERVER, in );
+        in.writeByte( 0xFF );
+        ByteBuf out = EntityIdRewriter.rewriteClientbound( in, SERVER, CLIENT, P26X4 );
+        assertNotNull( out );
+        assertEquals( 102, DefinedPacket.readVarInt( out ) );
+        assertEquals( CLIENT, DefinedPacket.readVarInt( out ) );
+        // 100 ist in 26.4 set_default_spawn_position, keine Entity-ID
+        ByteBuf other = packet( 100 );
+        DefinedPacket.writeVarInt( SERVER, other );
+        assertNull( EntityIdRewriter.rewriteClientbound( other, SERVER, CLIENT, P26X4 ) );
+    }
+
+    @Test
+    public void iceBallOwnerIn26x4()
+    {
+        // ice_ball (70) ist ein Wurfgeschoss: data = Werfer
+        ByteBuf out = EntityIdRewriter.rewriteClientbound( addEntityWithOwner( 70, SERVER ), SERVER, CLIENT, P26X4 );
+        assertNotNull( out );
+        DefinedPacket.readVarInt( out );
+        DefinedPacket.readVarInt( out );
+        out.skipBytes( 16 );
+        assertEquals( 70, DefinedPacket.readVarInt( out ) );
+        out.skipBytes( 24 + 1 + 3 );
+        assertEquals( CLIENT, DefinedPacket.readVarInt( out ) );
+        assertFalse( out.isReadable() );
+        // fishing_bobber ist in 26.4 die 162, der Spieler 161
+        assertNotNull( EntityIdRewriter.rewriteClientbound( addEntityWithOwner( 162, SERVER ), SERVER, CLIENT, P26X4 ) );
+        assertNull( EntityIdRewriter.rewriteClientbound( addEntityWithOwner( 161, SERVER ), SERVER, CLIENT, P26X4 ) );
+        // In 26.3 ist 70 interaction, kein Besitzer
+        assertNull( EntityIdRewriter.rewriteClientbound( addEntityWithOwner( 70, SERVER ), SERVER, CLIENT, P26X3 ) );
+    }
+
+    @Test
+    public void configPacketsBecomePlayPacketsIn26x4()
+    {
+        // commands: Konfig 21 -> Spiel 17, Inhalt bleibt
+        ByteBuf commands = packet( 21 );
+        commands.writeBytes( new byte[]
+        {
+            1, 0, 0, 0
+        } );
+        ByteBuf play = SeamlessState.configToPlay( commands, P26X4 );
+        assertNotNull( play );
+        assertEquals( 17, DefinedPacket.readVarInt( play ) );
+        assertEquals( 4, play.readableBytes() );
+        // clear_dialog: Konfig 18 -> Spiel 143
+        assertEquals( 143, DefinedPacket.readVarInt( SeamlessState.configToPlay( packet( 18 ), P26X4 ) ) );
+        // In 26.3 gibt es Konfig 21 nicht
+        assertNull( SeamlessState.configToPlay( packet( 21 ), P26X3 ) );
     }
 }
