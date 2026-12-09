@@ -100,6 +100,11 @@ public class UpstreamBridge extends PacketHandler
     @Override
     public boolean shouldHandle(PacketWrapper packet) throws Exception
     {
+        // TryCity: Position des Clients mitlesen, auch die Bewegungen, die während eines Wechsels unten verworfen werden
+        if ( con.getSeamless().isActive() )
+        {
+            con.getSeamless().watchClient( packet );
+        }
         ServerConnection server = con.getServer();
         if ( server != null && server.isConnected() )
         {

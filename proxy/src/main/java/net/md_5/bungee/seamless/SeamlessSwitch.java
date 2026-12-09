@@ -40,6 +40,21 @@ public final class SeamlessSwitch
     public static final boolean DEBUG = Boolean.getBoolean( "trycity.seamless.debug" );
     public static final long FREEZE_TIMEOUT_MS = Long.getLong( "trycity.seamless.freezeTimeoutMs", 3000L );
     public static final long GHOST_CLEANUP_DELAY_MS = Long.getLong( "trycity.seamless.ghostDelayMs", 5000L );
+    // Entity-IDs ab hier (die obersten 16) bleiben beim Client über einen Wechsel mit behaltener Position stehen: Marker,
+    // die der neue Server mit derselben ID gleich neu schickt (SMPGlobal: Grenzwand-Shader). Er ersetzt sie in einem
+    // Bündel, so ist nie ein Bild ohne sie. Was er nicht neu schickt, nimmt der Proxy kurz nach der Freigabe weg.
+    public static final int CARRIED_ENTITY_ID_MIN = 0x7FFFFFF0;
+    public static final long CARRIED_ENTITY_GRACE_MS = 1000L;
+    // Übertritt an einer Regionsgrenze: setzt der neue Server den Spieler auf eine Stelle seines eigenen Weges und ist der
+    // Client höchstens so weit (Blöcke) davon weg, bleibt der Client stehen und läuft ohne Halt weiter (0 = aus).
+    // Den Server holt der Proxy danach Schritt für Schritt nach (je Tick einer).
+    public static final double KEEP_POSITION_BLOCKS = Double.parseDouble( System.getProperty( "trycity.seamless.keepPositionBlocks", "24" ) );
+    // So nah muss das Ankunftsziel an einer Stelle liegen, die der Client zuletzt gemeldet hat (sonst: Teleport, kein Übertritt)
+    public static final double KEEP_PATH_BLOCKS = 2.0;
+    // Schrittweite beim Nachholen: der Server nimmt im i-ten Bewegungspaket eines Ticks höchstens 10 * Wurzel(i) Blöcke
+    // ab Tickbeginn an (Leaf 26.1.2 gemessen: 16 Blöcke in 2 Paketen = "moved too quickly"). 7 hält auch, wenn zwei
+    // Schritte in denselben Tick fallen (14 < 14,1).
+    public static final double CATCH_UP_STEP = 7.0;
     // Hängt der Zielserver so lange in der abgefangenen Konfiguration oder vor dem Login, geht es zurück in eine Lobby (0 = aus)
     public static final long SWITCH_TIMEOUT_MS = Long.getLong( "trycity.seamless.switchTimeoutMs", 10000L );
     // Nur Wechsel zwischen Servern, deren Name hierauf passt (beide Seiten)
@@ -573,13 +588,24 @@ public final class SeamlessSwitch
         public static final int WAYPOINT = 138;
         public static final int CLEAR_DIALOG = 139;
         // PLAY, Client -> Server
+        public static final int SB_ACCEPT_TELEPORTATION = 0;
         public static final int SB_ATTACK = 1;
         public static final int SB_CHAT_SESSION_UPDATE = 10;
         public static final int SB_ENTITY_TAG_QUERY = 25;
         public static final int SB_INTERACT = 26;
+        public static final int SB_MOVE_PLAYER_POS = 30;
+        public static final int SB_MOVE_PLAYER_POS_ROT = 31;
+        public static final int SB_MOVE_PLAYER_ROT = 32;
+        public static final int SB_MOVE_PLAYER_STATUS_ONLY = 33;
+        public static final int SB_MOVE_VEHICLE = 34;
         public static final int SB_PICK_ITEM_FROM_ENTITY = 37;
         public static final int SB_PLAYER_ABILITIES = 40;
         public static final int SB_PLAYER_COMMAND = 42;
+        // Aktionen von SB_PLAYER_COMMAND (26.1 bis 26.3 gleich)
+        public static final int COMMAND_START_SPRINTING = 1;
+        public static final int COMMAND_START_FALL_FLYING = 6;
+        // Gedrückte Tasten (vorwärts ... springen, schleichen, sprinten); der Client schickt es nur bei Änderung
+        public static final int SB_PLAYER_INPUT = 43;
         public static final int SB_PLAYER_LOADED = 44;
         public static final int SB_RESOURCE_PACK = 49;
         // CONFIGURATION, Server -> Client

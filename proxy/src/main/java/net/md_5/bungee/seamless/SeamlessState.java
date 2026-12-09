@@ -5,8 +5,10 @@ import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -58,7 +60,10 @@ import net.md_5.bungee.seamless.SeamlessSwitch.Ids;
  * den Client und alles Gespeicherte hinterher.</li>
  * <li>Sonst AWAIT_LOGIN: FinishConfiguration geht an den Server, Login wird
  * abgefangen, Reste des alten Servers werden entfernt.</li>
- * <li>FROZEN: Der Spieler schwebt, bis der Chunk unter ihm da ist.</li>
+ * <li>FROZEN: Der Spieler schwebt, bis der Chunk unter ihm da ist. Will der neue
+ * Server ihn dicht neben der Stelle absetzen, an der der Client gerade steht
+ * (Übertritt an einer Regionsgrenze), bleibt er stattdessen einfach stehen und
+ * läuft ohne Halt weiter.</li>
  * </ol>
  *
  * Alle Aufrufe kommen aus derselben Netty-Schleife: BungeeCord legt die
@@ -73,6 +78,16 @@ public final class SeamlessState
         IDLE, ABSORBING, FALLBACK, AWAIT_LOGIN, FROZEN;
     }
     //
+    // Teleport-Flags Relative: X, Y, Z, Y_ROT, X_ROT, DELTA_X, DELTA_Y, DELTA_Z (Bit 0-7)
+    static final int RELATIVE_ALL = 0xFF;
+    // So viele Client-Positionen merkt sich der Weg (20 je Sekunde beim Laufen, im Stand seltener)
+    static final int TRAIL = 64;
+    // Eigene Flags, die der Client selbst steuert und die ein Wechsel nicht löschen darf: Schleichen, Sprinten, Schwimmen, Gleiten
+    static final int CLIENT_FLAGS = 0x02 | 0x08 | 0x10 | 0x80;
+    static final int FLAG_CROUCHING = 0x02;
+    static final int FLAG_SPRINTING = 0x08;
+    static final int FLAG_SWIMMING = 0x10;
+    static final int FLAG_FALL_FLYING = 0x80;
     private static final String STUCK_MESSAGE = "§c§lVerbindung §8» §7Der Server antwortet gerade nicht, du kommst zurück in die Lobby.";
     private final UserConnection con;
     private boolean active;
@@ -98,6 +113,8 @@ public final class SeamlessState
     private boolean knownPacksAsked;
     // Was der Client gerade sieht
     private final Set<Integer> entities = new HashSet<>();
+    // Vom alten Server behaltene Marker (IDs ab CARRIED_ENTITY_ID_MIN), bis der neue sie ersetzt
+    private final Set<Integer> carried = new HashSet<>();
     private final Set<Long> chunks = new HashSet<>();
     private final Set<Integer> ownEffects = new HashSet<>();
     private final Set<String> cooldowns = new HashSet<>();
@@ -117,6 +134,43 @@ public final class SeamlessState
     private boolean arrivalKnown;
     private long arrivalChunk;
     private Set<Long> ghostChunks;
+    // Wo der Client gerade steht (aus seinen Bewegungspaketen) und der Seed-Hash der Welt aus dem letzten Login
+    private boolean clientPosKnown;
+    private double clientX;
+    private double clientY;
+    private double clientZ;
+    private long worldSeed;
+    private boolean clientOnGround;
+    // Der Weg des Clients: seine letzten gemeldeten Positionen (Ring), daran erkennt man einen Grenzübertritt
+    private final double[] trail = new double[ TRAIL * 3 ];
+    private int trailCount;
+    private int trailNext;
+    // Flags des eigenen Spielers, wie der Server sie zuletzt geschickt hat (Sprinten, Gleiten ...), und die beim Wechsel behaltenen
+    private int ownFlags;
+    private int keptFlags;
+    // Beim Wechsel in dieselbe Welt: erst beim Ankunfts-Teleport entscheiden, ob der Client einfach stehen bleibt
+    private boolean keepCandidate;
+    private String keepVeto;
+    private boolean hovering;
+    // Client bleibt stehen: auf diese Teleport-ID wartet der Server noch, und dorthin hat er den Spieler gesetzt
+    private volatile int stayId = -1;
+    private double stayX;
+    private double stayY;
+    private double stayZ;
+    private long stayUntil;
+    // Bis dahin jeden weiteren Teleport ins Log (Rückholer nach dem Wechsel finden)
+    private long watchTeleportsUntil;
+    // Zuletzt gesendete Tasten des Clients (Inhalt von player_input ohne Paketnummer)
+    private volatile byte[] lastInput;
+    // Server wird gerade Schritt für Schritt an die echte Position des Clients nachgeholt (nur im Client-Thread)
+    private boolean catchingUp;
+    private ServerConnection catchUpServer;
+    private double catchUpX;
+    private double catchUpY;
+    private double catchUpZ;
+    private int catchUpSteps;
+    private double catchUpStart;
+    private boolean glideAnnounced;
 
     public SeamlessState(UserConnection con)
     {
@@ -142,6 +196,8 @@ public final class SeamlessState
     public boolean tryBegin(BungeeServerInfo targetInfo)
     {
         configDigest = null;
+        stayId = -1;
+        catchingUp = false;
         if ( !active )
         {
             if ( SeamlessSwitch.ENABLED )
@@ -502,6 +558,17 @@ public final class SeamlessState
         signedChatSeen = false;
         dead = false;
         viewDistance = login.getViewDistance();
+        worldSeed = login.getSeed();
+        forgetClientPosition();
+        ownFlags = 0;
+        stayId = -1;
+    }
+
+    private void forgetClientPosition()
+    {
+        clientPosKnown = false;
+        trailCount = 0;
+        trailNext = 0;
     }
 
     // Login beim nahtlosen Wechsel: nichts davon geht als Login an den Client
@@ -530,6 +597,24 @@ public final class SeamlessState
         con.getCh().write( camera );
 
         boolean otherDimension = !Objects.equals( login.getDimension(), con.getDimension() );
+        // Gleicher Seed-Hash: dieselbe Welt auf einem anderen Server (Regionen des SMP), die Chunks beim Client passen noch
+        boolean sameWorld = !otherDimension && login.getSeed() == worldSeed;
+        if ( SeamlessSwitch.KEEP_POSITION_BLOCKS <= 0 )
+        {
+            keepVeto = "Position behalten ist aus";
+        } else if ( !sameWorld )
+        {
+            keepVeto = String.format( Locale.ROOT, "andere Welt (Seed-Hash %d, vorher %d)", login.getSeed(), worldSeed );
+        } else if ( !clientPosKnown )
+        {
+            keepVeto = "Client-Position unbekannt";
+        } else
+        {
+            keepVeto = null;
+        }
+        worldSeed = login.getSeed();
+        // Was der Client selbst steuert (Sprinten, Gleiten ...), bleibt; der neue Server erfährt es nach der Ankunft
+        keptFlags = ownFlags & CLIENT_FLAGS;
         if ( otherDimension )
         {
             // Andere Dimensionsart: der Client muss die Welt neu bauen (kurzer Ladebildschirm)
@@ -541,7 +626,9 @@ public final class SeamlessState
             SeamlessSwitch.debug( con, "andere Dimension, Wechsel per Respawn" );
         } else
         {
-            removeOldEntities( clientId );
+            // Wand-Marker nur bei gleicher Welt und Aussicht aufs Stehenbleiben behalten: sonst zeigten sie
+            // Grenzen am falschen Ort
+            removeOldEntities( clientId, keepVeto == null );
             removeOwnEffects( clientId );
             resetCooldowns();
             resetOwnEntityData( clientId );
@@ -563,7 +650,7 @@ public final class SeamlessState
             }
             ghostChunks = ghosts;
             chunks.clear();
-            freeze();
+            freeze( keepVeto == null );
         }
 
         con.unsafe().sendPacket( new ViewDistance( login.getViewDistance() ) );
@@ -634,20 +721,50 @@ public final class SeamlessState
         serverScoreboard.clear();
     }
 
-    private void removeOldEntities(int clientId)
+    private void removeOldEntities(int clientId, boolean carry)
     {
+        entities.addAll( carried );
+        carried.clear();
         entities.remove( clientId );
-        if ( !entities.isEmpty() )
+        if ( carry )
+        {
+            for ( Iterator<Integer> it = entities.iterator(); it.hasNext(); )
+            {
+                int id = it.next();
+                if ( id >= SeamlessSwitch.CARRIED_ENTITY_ID_MIN )
+                {
+                    carried.add( id );
+                    it.remove();
+                }
+            }
+        }
+        removeEntities( entities );
+        entities.clear();
+    }
+
+    private void removeEntities(Set<Integer> ids)
+    {
+        if ( !ids.isEmpty() )
         {
             ByteBuf remove = toClient( Ids.REMOVE_ENTITIES );
-            DefinedPacket.writeVarInt( entities.size(), remove );
-            for ( int id : entities )
+            DefinedPacket.writeVarInt( ids.size(), remove );
+            for ( int id : ids )
             {
                 DefinedPacket.writeVarInt( id, remove );
             }
             con.getCh().write( remove );
         }
-        entities.clear();
+    }
+
+    // Behaltene Marker, die der neue Server nicht ersetzt hat, beim Client wegnehmen
+    private void dropCarried()
+    {
+        if ( !carried.isEmpty() )
+        {
+            removeEntities( carried );
+            SeamlessSwitch.debug( con, carried.size() + " behaltene Marker entfernt" );
+            carried.clear();
+        }
     }
 
     // Eigene Metadaten auf Standard: der neue Server schickt nur Werte, die davon abweichen.
@@ -657,13 +774,15 @@ public final class SeamlessState
     {
         ByteBuf data = toClient( Ids.SET_ENTITY_DATA );
         DefinedPacket.writeVarInt( clientId, data );
-        metaByte( data, 0, 0 ); // Flags: Feuer, Schleichen, Unsichtbar, Leuchten ...
+        // Flags: Feuer, Unsichtbar, Leuchten ... weg; Sprinten und Gleiten bleiben, sonst fällt man beim Übertritt aus dem Flug
+        metaByte( data, 0, keptFlags );
+        ownFlags = keptFlags;
         metaVarInt( data, 1, 1, 300 ); // Luft
         meta( data, 2, 6 ).writeBoolean( false ); // eigener Name
         meta( data, 3, 8 ).writeBoolean( false );
         meta( data, 4, 8 ).writeBoolean( false ); // lautlos
         meta( data, 5, 8 ).writeBoolean( false ); // keine Schwerkraft
-        metaVarInt( data, 6, 20, 0 ); // Pose: STANDING
+        metaVarInt( data, 6, 20, keptPose() ); // Pose passend zu den behaltenen Flags, sonst steht man kurz auf
         metaVarInt( data, 7, 1, 0 ); // Vereisung
         metaByte( data, 8, 0 ); // Hand benutzen, Riptide
         metaVarInt( data, 10, 17, 0 ); // Effekt-Partikel: leere Liste
@@ -677,6 +796,24 @@ public final class SeamlessState
         metaVarInt( data, 20, 19, 0 ); // Papagei rechts
         data.writeByte( 0xFF );
         con.getCh().write( data );
+    }
+
+    // Pose-Nummern 26.1: STANDING 0, FALL_FLYING 1, SWIMMING 3, CROUCHING 5
+    private int keptPose()
+    {
+        if ( ( keptFlags & FLAG_FALL_FLYING ) != 0 )
+        {
+            return 1;
+        }
+        if ( ( keptFlags & FLAG_SWIMMING ) != 0 )
+        {
+            return 3;
+        }
+        if ( ( keptFlags & FLAG_CROUCHING ) != 0 )
+        {
+            return 5;
+        }
+        return 0;
     }
 
     private static ByteBuf meta(ByteBuf data, int index, int serializer)
@@ -711,17 +848,19 @@ public final class SeamlessState
     /*========================================================================*/
     // Schweben, bis der Ankunfts-Chunk da ist
 
-    private void freeze()
+    // mayKeep = der Client darf vielleicht stehen bleiben: dann erst beim Ankunfts-Teleport schweben, falls nicht
+    private void freeze(boolean mayKeep)
     {
         phase = Phase.FROZEN;
         arrivalKnown = false;
         heldAbilities = null;
         heldGameMode = null;
-        ByteBuf abilities = toClient( Ids.PLAYER_ABILITIES );
-        abilities.writeByte( 0x02 | 0x04 );
-        abilities.writeFloat( 0.0F );
-        abilities.writeFloat( 0.1F );
-        con.getCh().write( abilities );
+        keepCandidate = mayKeep;
+        hovering = false;
+        if ( !mayKeep )
+        {
+            hover();
+        }
 
         final int frozenGeneration = generation;
         con.getCh().getHandle().eventLoop().schedule( () ->
@@ -734,6 +873,17 @@ public final class SeamlessState
         }, SeamlessSwitch.FREEZE_TIMEOUT_MS, TimeUnit.MILLISECONDS );
     }
 
+    // Fliegen ohne Tempo: der Spieler bleibt in der Luft stehen, bis der Chunk am Ziel da ist
+    private void hover()
+    {
+        hovering = true;
+        ByteBuf abilities = toClient( Ids.PLAYER_ABILITIES );
+        abilities.writeByte( 0x02 | 0x04 );
+        abilities.writeFloat( 0.0F );
+        abilities.writeFloat( 0.1F );
+        con.getCh().write( abilities );
+    }
+
     // announceLoaded = dem Server melden, dass der Client die Welt hat (nicht nach einem Respawn, das meldet der Client selbst)
     private void release(boolean announceLoaded)
     {
@@ -742,37 +892,68 @@ public final class SeamlessState
             return;
         }
         phase = Phase.IDLE;
+        keepCandidate = false;
+        boolean wasHovering = hovering;
+        hovering = false;
         // Zuerst der Spielmodus: der setzt beim Client die Fähigkeiten, die echten kommen danach
         if ( heldGameMode != null )
         {
             con.getCh().write( Unpooled.wrappedBuffer( heldGameMode ) );
             heldGameMode = null;
         }
-        ByteBuf abilities;
+        ByteBuf abilities = null;
         if ( heldAbilities != null )
         {
             abilities = Unpooled.wrappedBuffer( heldAbilities );
-        } else
+        } else if ( wasHovering )
         {
+            // Das Schweben muss weg, auch wenn der Server keine Fähigkeiten geschickt hat
             abilities = toClient( Ids.PLAYER_ABILITIES );
             abilities.writeByte( 0 );
             abilities.writeFloat( 0.05F );
             abilities.writeFloat( 0.1F );
         }
         heldAbilities = null;
-        con.getCh().write( abilities );
+        if ( abilities != null )
+        {
+            con.getCh().write( abilities );
+        }
 
         // Sonst wartet der Server 60 Ticks, bevor er Bewegungen annimmt
         if ( announceLoaded && target != null && !target.isObsolete() )
         {
             target.getCh().write( toServer( Ids.SB_PLAYER_LOADED ) );
+            if ( lastInput != null )
+            {
+                // Gehaltene Tasten (Schleichen!) kennt der neue Server sonst erst beim nächsten Loslassen; Leaf nimmt
+                // Schleichen erst nach player_loaded an
+                ByteBuf input = toServer( Ids.SB_PLAYER_INPUT );
+                input.writeBytes( lastInput );
+                target.getCh().write( input );
+            }
+            if ( wasHovering )
+            {
+                // Steht der Client, macht das announceMovementState nach dem Nachholen der Position
+                announceMovementState( target );
+            }
         }
+        watchTeleportsUntil = System.currentTimeMillis() + 3000;
 
         final int releasedGeneration = generation;
         con.getCh().getHandle().eventLoop().schedule( () ->
         {
             cleanupGhosts( releasedGeneration );
         }, SeamlessSwitch.GHOST_CLEANUP_DELAY_MS, TimeUnit.MILLISECONDS );
+        if ( !carried.isEmpty() )
+        {
+            con.getCh().getHandle().eventLoop().schedule( () ->
+            {
+                if ( generation == releasedGeneration && !con.getCh().isClosed() )
+                {
+                    dropCarried();
+                }
+            }, SeamlessSwitch.CARRIED_ENTITY_GRACE_MS, TimeUnit.MILLISECONDS );
+        }
         SeamlessSwitch.debug( con, "freigegeben" );
     }
 
@@ -927,7 +1108,8 @@ public final class SeamlessState
             Ids.ADD_ENTITY, Ids.REMOVE_ENTITIES, Ids.LEVEL_CHUNK_WITH_LIGHT, Ids.FORGET_LEVEL_CHUNK, Ids.SET_CHUNK_CACHE_CENTER,
             Ids.UPDATE_MOB_EFFECT, Ids.REMOVE_MOB_EFFECT, Ids.OPEN_SCREEN, Ids.CONTAINER_CLOSE, Ids.PLAYER_CHAT,
             Ids.RESOURCE_PACK_PUSH, Ids.RESOURCE_PACK_POP, Ids.RESPAWN, Ids.START_CONFIGURATION, Ids.PLAYER_ABILITIES,
-            Ids.PLAYER_POSITION, Ids.COOLDOWN, Ids.WAYPOINT, Ids.SET_HEALTH, Ids.PLAYER_COMBAT_KILL, Ids.GAME_EVENT
+            Ids.PLAYER_POSITION, Ids.COOLDOWN, Ids.WAYPOINT, Ids.SET_HEALTH, Ids.PLAYER_COMBAT_KILL, Ids.GAME_EVENT,
+            Ids.SET_ENTITY_DATA
         };
         for ( int id : ids )
         {
@@ -950,6 +1132,7 @@ public final class SeamlessState
             case Ids.ADD_ENTITY:
                 int added = DefinedPacket.readVarInt( buf );
                 entities.add( added );
+                carried.remove( added );
                 buf.skipBytes( 16 );
                 if ( DefinedPacket.readVarInt( buf ) == Ids.entityType( Ids.FIREWORK_ROCKET_TYPE, con.getPendingConnection().getVersion() ) )
                 {
@@ -962,6 +1145,7 @@ public final class SeamlessState
                 {
                     int removed = DefinedPacket.readVarInt( buf );
                     entities.remove( removed );
+                    carried.remove( removed );
                     fireworks.remove( removed );
                 }
                 return true;
@@ -1034,6 +1218,8 @@ public final class SeamlessState
                 // Der Client baut seine Welt neu auf
                 clearWorld();
                 dead = false;
+                forgetClientPosition();
+                stayId = -1;
                 if ( phase == Phase.FROZEN )
                 {
                     // Nach einem Respawn meldet der Client das Laden selbst
@@ -1050,6 +1236,13 @@ public final class SeamlessState
                 return true;
             case Ids.PLAYER_POSITION:
                 return onPlayerPosition( packet, buf );
+            case Ids.SET_ENTITY_DATA:
+                // Nur die Flags des eigenen Spielers (Index 0 steht vorn): ob er sprintet oder gleitet
+                if ( DefinedPacket.readVarInt( buf ) == con.getClientEntityId() && buf.readUnsignedByte() == 0 && DefinedPacket.readVarInt( buf ) == 0 )
+                {
+                    ownFlags = buf.readUnsignedByte();
+                }
+                return true;
             case Ids.SET_HEALTH:
                 dead = buf.readFloat() <= 0;
                 return true;
@@ -1135,14 +1328,41 @@ public final class SeamlessState
         // ein zweites Mal (Spawn), freigegeben wird erst, wenn der Chunk am letzten Ziel da ist
         if ( phase != Phase.FROZEN )
         {
-            return true;
+            return afterArrival( buf );
         }
-        DefinedPacket.readVarInt( buf );
+        int teleportId = DefinedPacket.readVarInt( buf );
         double x = buf.readDouble();
-        buf.readDouble();
+        double y = buf.readDouble();
         double z = buf.readDouble();
         buf.skipBytes( 24 + 8 );
         int relatives = buf.readInt();
+        // Nur der erste Teleport nach dem Login entscheidet, ob der Client stehen bleibt
+        boolean mayKeep = keepCandidate;
+        keepCandidate = false;
+        String veto = mayKeep ? keepRejection( x, y, z, relatives ) : keepVeto;
+        if ( veto == null )
+        {
+            // Grenzübertritt: der Server setzt ihn auf eine Stelle seines Weges. Stehen lassen, samt Blick und Schwung;
+            // nach der Bestätigung holt onServerbound den Server Schritt für Schritt an die echte Position nach.
+            // Ohne das liefe er die Strecke seit dem Wechsel zurück.
+            stayX = x;
+            stayY = y;
+            stayZ = z;
+            stayUntil = System.currentTimeMillis() + 2000;
+            stayId = teleportId;
+            con.getCh().write( stayPacket( teleportId ) );
+            SeamlessSwitch.info( con, String.format( Locale.ROOT, "Position behalten: Ziel %.2f %.2f %.2f, Client %.2f %.2f %.2f (%.1f Blöcke)",
+                    x, y, z, clientX, clientY, clientZ, distanceToClient( x, y, z ) ) );
+            release( true );
+            return false;
+        }
+        SeamlessSwitch.info( con, String.format( Locale.ROOT, "Position zurückgesetzt auf %.2f %.2f %.2f: %s", x, y, z, veto ) );
+        // Woanders hin: die Marker des alten Servers beschreiben Grenzen, die hier nicht gelten
+        dropCarried();
+        if ( !hovering )
+        {
+            hover();
+        }
         if ( ( relatives & 0b101 ) != 0 )
         {
             // Relative Teleports kennen wir nicht genau: Freigabe per Zeitlimit
@@ -1159,9 +1379,248 @@ public final class SeamlessState
         return true;
     }
 
+    // null = Client darf stehen bleiben, sonst der Grund dagegen (fürs Log)
+    private String keepRejection(double x, double y, double z, int relatives)
+    {
+        if ( ( relatives & 0b111 ) != 0 )
+        {
+            return "relativer Teleport (" + relatives + ")";
+        }
+        if ( !clientPosKnown )
+        {
+            return "Client-Position unbekannt";
+        }
+        double distance = distanceToClient( x, y, z );
+        if ( distance > SeamlessSwitch.KEEP_POSITION_BLOCKS )
+        {
+            return String.format( Locale.ROOT, "Client %.1f Blöcke entfernt (bei %.2f %.2f %.2f)", distance, clientX, clientY, clientZ );
+        }
+        double offPath = distanceToTrail( x, y, z );
+        if ( offPath > SeamlessSwitch.KEEP_PATH_BLOCKS )
+        {
+            // Ein echter Teleport (Enderperle, /tpa ...), der zufällig in der Nähe landet
+            return String.format( Locale.ROOT, "Ziel liegt nicht auf dem Weg des Clients (%.1f Blöcke daneben)", offPath );
+        }
+        return null;
+    }
+
+    private double distanceToClient(double x, double y, double z)
+    {
+        double dx = x - clientX;
+        double dy = y - clientY;
+        double dz = z - clientZ;
+        return Math.sqrt( dx * dx + dy * dy + dz * dz );
+    }
+
+    // Abstand zur nächsten Stelle, die der Client zuletzt gemeldet hat
+    private double distanceToTrail(double x, double y, double z)
+    {
+        double best = Double.MAX_VALUE;
+        for ( int i = 0; i < trailCount; i++ )
+        {
+            double dx = x - trail[i * 3];
+            double dy = y - trail[i * 3 + 1];
+            double dz = z - trail[i * 3 + 2];
+            best = Math.min( best, dx * dx + dy * dy + dz * dz );
+        }
+        return Math.sqrt( best );
+    }
+
+    // Teleport nach der Freigabe; false = nicht an den Client
+    private boolean afterArrival(ByteBuf buf)
+    {
+        long now = System.currentTimeMillis();
+        boolean pending = stayId >= 0 && now < stayUntil;
+        if ( !pending && now >= watchTeleportsUntil )
+        {
+            return true;
+        }
+        int teleportId = DefinedPacket.readVarInt( buf );
+        double x = buf.readDouble();
+        double y = buf.readDouble();
+        double z = buf.readDouble();
+        buf.skipBytes( 24 + 8 );
+        int relatives = buf.readInt();
+        if ( pending && ( relatives & 0b111 ) == 0 && Math.abs( x - stayX ) <= 0.5 && Math.abs( y - stayY ) <= 0.5 && Math.abs( z - stayZ ) <= 0.5 )
+        {
+            // Noch einmal dasselbe Ziel, bevor der Client bestätigt hat (Plugin teleportiert beim Join erneut, oder der
+            // Server wiederholt seinen Teleport): wieder stehen lassen, sonst ginge es doch zurück
+            stayId = teleportId;
+            con.getCh().write( stayPacket( teleportId ) );
+            SeamlessSwitch.info( con, String.format( Locale.ROOT, "zweiter Teleport aufs Ankunftsziel (ID %d) abgefangen", teleportId ) );
+            return false;
+        }
+        SeamlessSwitch.info( con, String.format( Locale.ROOT, "Teleport kurz nach dem Wechsel: ID %d nach %.2f %.2f %.2f (relativ %d), Client bei %.2f %.2f %.2f",
+                teleportId, x, y, z, relatives, clientX, clientY, clientZ ) );
+        stayId = -1;
+        return true;
+    }
+
+    // Der Client hat das Stehenbleiben bestätigt: der Server steht jetzt am Ankunftsziel, der Client woanders.
+    // Den Server mit eigenen Schritten nachholen, je Tick einer (der Server prüft ab Tickbeginn: im i-ten Paket
+    // höchstens 10 * Wurzel(i) Blöcke). Solange hält onServerbound die Bewegungen des Clients zurück.
+    private void catchUp(ServerConnection server)
+    {
+        catchUpServer = server;
+        catchUpX = stayX;
+        catchUpY = stayY;
+        catchUpZ = stayZ;
+        catchUpSteps = 0;
+        catchUpStart = distanceToClient( stayX, stayY, stayZ );
+        glideAnnounced = false;
+        catchingUp = true;
+        catchUpStep();
+    }
+
+    private void catchUpStep()
+    {
+        ServerConnection server = catchUpServer;
+        if ( !catchingUp || server == null || server.isObsolete() || server != con.getServer() || con.getCh().isClosed() )
+        {
+            catchingUp = false;
+            return;
+        }
+        double dx = clientX - catchUpX;
+        double dy = clientY - catchUpY;
+        double dz = clientZ - catchUpZ;
+        double distance = Math.sqrt( dx * dx + dy * dy + dz * dz );
+        boolean last = distance <= SeamlessSwitch.CATCH_UP_STEP || catchUpSteps >= 8;
+        if ( last )
+        {
+            catchUpX = clientX;
+            catchUpY = clientY;
+            catchUpZ = clientZ;
+        } else
+        {
+            double f = SeamlessSwitch.CATCH_UP_STEP / distance;
+            catchUpX += dx * f;
+            catchUpY += dy * f;
+            catchUpZ += dz * f;
+        }
+        ByteBuf move = toServer( Ids.SB_MOVE_PLAYER_POS );
+        move.writeDouble( catchUpX );
+        move.writeDouble( catchUpY );
+        move.writeDouble( catchUpZ );
+        move.writeByte( clientOnGround ? 1 : 0 );
+        server.getCh().write( move );
+        catchUpSteps++;
+        if ( !glideAnnounced && ( keptFlags & FLAG_FALL_FLYING ) != 0 && !clientOnGround )
+        {
+            // Gleitet der Spieler auch für den Server, erlaubt der 300 statt 100 (Quadrat) je Paket
+            server.getCh().write( playerCommand( Ids.COMMAND_START_FALL_FLYING ) );
+            glideAnnounced = true;
+        }
+        if ( !last )
+        {
+            con.getCh().getHandle().eventLoop().schedule( this::catchUpStep, 60, TimeUnit.MILLISECONDS );
+            return;
+        }
+        catchingUp = false;
+        if ( ( keptFlags & FLAG_SPRINTING ) != 0 )
+        {
+            server.getCh().write( playerCommand( Ids.COMMAND_START_SPRINTING ) );
+        }
+        if ( catchUpSteps > 1 )
+        {
+            SeamlessSwitch.info( con, String.format( Locale.ROOT, "Server nachgeholt: %.1f Blöcke in %d Schritten", catchUpStart, catchUpSteps ) );
+        }
+    }
+
+    // Was der Client beim Wechsel tat und der neue Server nicht weiß: sprinten, gleiten
+    private void announceMovementState(ServerConnection server)
+    {
+        if ( ( keptFlags & FLAG_SPRINTING ) != 0 )
+        {
+            server.getCh().write( playerCommand( Ids.COMMAND_START_SPRINTING ) );
+        }
+        if ( ( keptFlags & FLAG_FALL_FLYING ) != 0 && !clientOnGround )
+        {
+            server.getCh().write( playerCommand( Ids.COMMAND_START_FALL_FLYING ) );
+        }
+    }
+
+    private ByteBuf playerCommand(int action)
+    {
+        ByteBuf command = toServer( Ids.SB_PLAYER_COMMAND );
+        DefinedPacket.writeVarInt( con.getServerEntityId(), command );
+        DefinedPacket.writeVarInt( action, command );
+        DefinedPacket.writeVarInt( 0, command );
+        return command;
+    }
+
+    // Teleport, der nichts ändert: Position, Drehung und Schwung relativ, alles 0
+    private ByteBuf stayPacket(int teleportId)
+    {
+        return writeStay( toClient( Ids.PLAYER_POSITION ), teleportId );
+    }
+
+    static ByteBuf writeStay(ByteBuf out, int teleportId)
+    {
+        DefinedPacket.writeVarInt( teleportId, out );
+        out.writeZero( 6 * 8 + 2 * 4 );
+        out.writeInt( RELATIVE_ALL );
+        return out;
+    }
+
+    // Bewegungen des Clients mitlesen (UpstreamBridge.shouldHandle, also auch verworfene)
+    public void watchClient(PacketWrapper packet)
+    {
+        if ( packet.protocol != Protocol.GAME )
+        {
+            return;
+        }
+        ByteBuf buf = packet.buf.duplicate();
+        try
+        {
+            int id = Ids.serverboundBase( protocol(), DefinedPacket.readVarInt( buf ) );
+            if ( id == Ids.SB_MOVE_PLAYER_POS || id == Ids.SB_MOVE_PLAYER_POS_ROT || id == Ids.SB_MOVE_VEHICLE )
+            {
+                double x = buf.readDouble();
+                double y = buf.readDouble();
+                double z = buf.readDouble();
+                if ( Double.isFinite( x ) && Double.isFinite( y ) && Double.isFinite( z ) )
+                {
+                    clientX = x;
+                    clientY = y;
+                    clientZ = z;
+                    clientPosKnown = true;
+                    trail[trailNext * 3] = x;
+                    trail[trailNext * 3 + 1] = y;
+                    trail[trailNext * 3 + 2] = z;
+                    trailNext = ( trailNext + 1 ) % TRAIL;
+                    trailCount = Math.min( trailCount + 1, TRAIL );
+                }
+                if ( id == Ids.SB_MOVE_PLAYER_POS )
+                {
+                    clientOnGround = ( buf.readUnsignedByte() & 1 ) != 0;
+                } else if ( id == Ids.SB_MOVE_PLAYER_POS_ROT )
+                {
+                    buf.skipBytes( 8 );
+                    clientOnGround = ( buf.readUnsignedByte() & 1 ) != 0;
+                }
+            } else if ( id == Ids.SB_PLAYER_INPUT )
+            {
+                byte[] input = new byte[ buf.readableBytes() ];
+                buf.readBytes( input );
+                lastInput = input;
+            } else if ( id == Ids.SB_MOVE_PLAYER_ROT )
+            {
+                buf.skipBytes( 8 );
+                clientOnGround = ( buf.readUnsignedByte() & 1 ) != 0;
+            } else if ( id == Ids.SB_MOVE_PLAYER_STATUS_ONLY )
+            {
+                clientOnGround = ( buf.readUnsignedByte() & 1 ) != 0;
+            }
+        } catch ( RuntimeException ex )
+        {
+            // Unlesbar: Position bleibt, wie sie war
+        }
+    }
+
     private void clearWorld()
     {
         entities.clear();
+        carried.clear();
         chunks.clear();
         ownEffects.clear();
         cooldowns.clear();
@@ -1189,7 +1648,41 @@ public final class SeamlessState
                 return packet;
             }
             id = Ids.serverboundBase( protocol(), id );
-            if ( phase == Phase.FROZEN && id == Ids.SB_PLAYER_ABILITIES )
+            if ( id == Ids.SB_ACCEPT_TELEPORTATION && stayId >= 0 && DefinedPacket.readVarInt( buf ) == stayId )
+            {
+                // Bestätigung fürs Stehenbleiben: erst sie, dann holt der Proxy den Server zur echten Position nach
+                int accepted = stayId;
+                stayId = -1;
+                ServerConnection server = con.getServer();
+                if ( server != null && !server.isObsolete() )
+                {
+                    if ( buf.readableBytes() >= 3 * 8 + 2 * 4 )
+                    {
+                        // Ab 26.3 steht die Position des Clients in der Bestätigung, und ViaVersion macht daraus für ältere
+                        // Server einen Schritt dorthin: zu weit. Hier die Stelle, an die der Server ihn gesetzt hat.
+                        buf.skipBytes( 3 * 8 );
+                        ByteBuf rewritten = toServer( Ids.SB_ACCEPT_TELEPORTATION );
+                        DefinedPacket.writeVarInt( accepted, rewritten );
+                        rewritten.writeDouble( stayX );
+                        rewritten.writeDouble( stayY );
+                        rewritten.writeDouble( stayZ );
+                        rewritten.writeBytes( buf );
+                        server.getCh().write( rewritten );
+                    } else
+                    {
+                        server.getCh().write( packet );
+                    }
+                    catchUp( server );
+                    return null;
+                }
+                return packet;
+            }
+            if ( catchingUp && ( id == Ids.SB_MOVE_PLAYER_POS || id == Ids.SB_MOVE_PLAYER_POS_ROT ) )
+            {
+                // Der Server wird noch nachgeholt: dieser Schritt käme ihm zu weit vor (die Position kennt watchClient schon)
+                return null;
+            }
+            if ( phase == Phase.FROZEN && hovering && id == Ids.SB_PLAYER_ABILITIES )
             {
                 // Der Schwebe-Flug ist nur geliehen; ein "ich fliege" vom Client wäre für das Anticheat ein Flug-Hack
                 return null;
