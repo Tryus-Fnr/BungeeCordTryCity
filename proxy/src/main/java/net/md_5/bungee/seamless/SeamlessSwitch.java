@@ -55,6 +55,13 @@ public final class SeamlessSwitch
     // ab Tickbeginn an (Leaf 26.1.2 gemessen: 16 Blöcke in 2 Paketen = "moved too quickly"). 7 hält auch, wenn zwei
     // Schritte in denselben Tick fallen (14 < 14,1).
     public static final double CATCH_UP_STEP = 7.0;
+    // Gleiten über den Wechsel: so lange hält der Proxy das Gleiten beim Client, bis der neue Server es übernimmt. Der
+    // kann erst, wenn die Elytra aus den Spielerdaten da ist (SMPGlobal lädt sie nach dem Join, meist 0,5 bis 1,5 s).
+    // Unter 4 s bleiben: so lange lässt Vanilla einen Nicht-Gleitenden ohne allow-flight schweben (80 Ticks).
+    public static final long GLIDE_HOLD_MS = Long.getLong( "trycity.seamless.glideHoldMs", 3000L );
+    // Abstand der Versuche, dem Server das Gleiten zu melden, und wie lange er danach ohne Rückzieher gleiten muss
+    public static final long GLIDE_RETRY_MS = 250L;
+    public static final long GLIDE_STABLE_MS = 300L;
     // Hängt der Zielserver so lange in der abgefangenen Konfiguration oder vor dem Login, geht es zurück in eine Lobby (0 = aus)
     public static final long SWITCH_TIMEOUT_MS = Long.getLong( "trycity.seamless.switchTimeoutMs", 10000L );
     // Nur Wechsel zwischen Servern, deren Name hierauf passt (beide Seiten)

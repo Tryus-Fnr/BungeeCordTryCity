@@ -170,7 +170,17 @@ public final class SeamlessState
     private double catchUpZ;
     private int catchUpSteps;
     private double catchUpStart;
-    private boolean glideAnnounced;
+    // Gleiten halten (nur im Client-Thread; die Verbindung zum Server läuft im selben Event-Loop). Der neue Server kennt
+    // die Elytra erst nach dem Laden der Spielerdaten; ein "Gleiten starten" davor (oder während er schon gleitet)
+    // beantwortet er mit stopFallFlying, und das holt den Client aus der Luft. Bis er selbst gleitet, schickt der Proxy
+    // dem Client dessen Flags deshalb mit Gleiten weiter und meldet es dem Server immer wieder.
+    private boolean glideHold;
+    private long glideHoldStart;
+    private ServerConnection glideServer;
+    private int serverFlags;
+    private long serverGlidingSince;
+    private long lastGlideTry;
+    private int glideTries;
 
     public SeamlessState(UserConnection con)
     {
@@ -561,6 +571,7 @@ public final class SeamlessState
         worldSeed = login.getSeed();
         forgetClientPosition();
         ownFlags = 0;
+        glideHold = false;
         stayId = -1;
     }
 
@@ -615,6 +626,7 @@ public final class SeamlessState
         worldSeed = login.getSeed();
         // Was der Client selbst steuert (Sprinten, Gleiten ...), bleibt; der neue Server erfährt es nach der Ankunft
         keptFlags = ownFlags & CLIENT_FLAGS;
+        glideHold = false;
         if ( otherDimension )
         {
             // Andere Dimensionsart: der Client muss die Welt neu bauen (kurzer Ladebildschirm)
@@ -632,6 +644,7 @@ public final class SeamlessState
             removeOwnEffects( clientId );
             resetCooldowns();
             resetOwnEntityData( clientId );
+            startGlideHold();
             if ( openContainer >= 0 )
             {
                 ByteBuf close = toClient( Ids.CONTAINER_CLOSE );
@@ -936,6 +949,8 @@ public final class SeamlessState
                 // Steht der Client, macht das announceMovementState nach dem Nachholen der Position
                 announceMovementState( target );
             }
+            // Ab jetzt nimmt der Server Befehle an: Gleiten melden, bis er es übernimmt
+            glideServer = target;
         }
         watchTeleportsUntil = System.currentTimeMillis() + 3000;
 
@@ -1240,7 +1255,29 @@ public final class SeamlessState
                 // Nur die Flags des eigenen Spielers (Index 0 steht vorn): ob er sprintet oder gleitet
                 if ( DefinedPacket.readVarInt( buf ) == con.getClientEntityId() && buf.readUnsignedByte() == 0 && DefinedPacket.readVarInt( buf ) == 0 )
                 {
-                    ownFlags = buf.readUnsignedByte();
+                    int at = buf.readerIndex();
+                    int flags = buf.readUnsignedByte();
+                    if ( glideHold )
+                    {
+                        serverFlags = flags;
+                        if ( ( flags & FLAG_FALL_FLYING ) != 0 )
+                        {
+                            if ( serverGlidingSince == 0 )
+                            {
+                                serverGlidingSince = System.currentTimeMillis();
+                            }
+                        } else
+                        {
+                            // Server gleitet (noch) nicht: der Client soll trotzdem weiter gleiten (buf teilt den Inhalt)
+                            serverGlidingSince = 0;
+                            if ( !clientOnGround )
+                            {
+                                flags |= FLAG_FALL_FLYING;
+                                packet.buf.setByte( at, flags );
+                            }
+                        }
+                    }
+                    ownFlags = flags;
                 }
                 return true;
             case Ids.SET_HEALTH:
@@ -1467,7 +1504,6 @@ public final class SeamlessState
         catchUpZ = stayZ;
         catchUpSteps = 0;
         catchUpStart = distanceToClient( stayX, stayY, stayZ );
-        glideAnnounced = false;
         catchingUp = true;
         catchUpStep();
     }
@@ -1504,11 +1540,12 @@ public final class SeamlessState
         move.writeByte( clientOnGround ? 1 : 0 );
         server.getCh().write( move );
         catchUpSteps++;
-        if ( !glideAnnounced && ( keptFlags & FLAG_FALL_FLYING ) != 0 && !clientOnGround )
+        if ( catchUpSteps == 1 && glideHold )
         {
-            // Gleitet der Spieler auch für den Server, erlaubt der 300 statt 100 (Quadrat) je Paket
-            server.getCh().write( playerCommand( Ids.COMMAND_START_FALL_FLYING ) );
-            glideAnnounced = true;
+            // Erst nach diesem Schritt ist der Spieler für den Server in der Luft: gleich versuchen, falls die Elytra
+            // schon da ist
+            glideServer = server;
+            tryGlide();
         }
         if ( !last )
         {
@@ -1526,17 +1563,102 @@ public final class SeamlessState
         }
     }
 
-    // Was der Client beim Wechsel tat und der neue Server nicht weiß: sprinten, gleiten
+    // Was der Client beim Wechsel tat und der neue Server nicht weiß: sprinten (Gleiten: startGlideHold)
     private void announceMovementState(ServerConnection server)
     {
         if ( ( keptFlags & FLAG_SPRINTING ) != 0 )
         {
             server.getCh().write( playerCommand( Ids.COMMAND_START_SPRINTING ) );
         }
-        if ( ( keptFlags & FLAG_FALL_FLYING ) != 0 && !clientOnGround )
+    }
+
+    /*========================================================================*/
+    // Gleiten über den Wechsel halten
+
+    // Wechsel mit behaltener Position: gleitet der Client, bleibt er dabei, bis der neue Server mitgleitet
+    private void startGlideHold()
+    {
+        glideServer = null;
+        serverFlags = 0;
+        serverGlidingSince = 0;
+        lastGlideTry = 0;
+        glideTries = 0;
+        glideHold = ( keptFlags & FLAG_FALL_FLYING ) != 0 && !clientOnGround;
+        if ( glideHold )
         {
-            server.getCh().write( playerCommand( Ids.COMMAND_START_FALL_FLYING ) );
+            glideHoldStart = System.currentTimeMillis();
+            scheduleGlideStep( generation );
         }
+    }
+
+    private void scheduleGlideStep(int holdGeneration)
+    {
+        con.getCh().getHandle().eventLoop().schedule( () -> glideStep( holdGeneration ), 50, TimeUnit.MILLISECONDS );
+    }
+
+    private void glideStep(int holdGeneration)
+    {
+        if ( !glideHold )
+        {
+            return;
+        }
+        if ( generation != holdGeneration || con.getCh().isClosed() || dead )
+        {
+            glideHold = false;
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long held = now - glideHoldStart;
+        if ( serverGlidingSince != 0 && now - serverGlidingSince >= SeamlessSwitch.GLIDE_STABLE_MS )
+        {
+            glideHold = false;
+            SeamlessSwitch.info( con, String.format( Locale.ROOT, "Gleiten übernommen: Server gleitet nach %d ms (%d Versuche)",
+                    serverGlidingSince - glideHoldStart, glideTries ) );
+            return;
+        }
+        if ( clientOnGround )
+        {
+            endGlideHold( "Client gelandet", held );
+            return;
+        }
+        if ( held >= SeamlessSwitch.GLIDE_HOLD_MS )
+        {
+            endGlideHold( "Server lässt nicht gleiten", held );
+            return;
+        }
+        if ( now - lastGlideTry >= SeamlessSwitch.GLIDE_RETRY_MS )
+        {
+            tryGlide();
+        }
+        scheduleGlideStep( holdGeneration );
+    }
+
+    // Dem Server das Gleiten melden, solange er nicht gleitet. Geht es noch nicht (Elytra nicht geladen, für ihn am
+    // Boden), schickt er "Gleiten aus" zurück; das schluckt track(), solange gehalten wird
+    private void tryGlide()
+    {
+        ServerConnection server = glideServer;
+        if ( !glideHold || serverGlidingSince != 0 || server == null || server.isObsolete() || server != con.getServer() || phase != Phase.IDLE )
+        {
+            return;
+        }
+        server.getCh().write( playerCommand( Ids.COMMAND_START_FALL_FLYING ) );
+        lastGlideTry = System.currentTimeMillis();
+        glideTries++;
+    }
+
+    // Ohne Übernahme zu Ende: dem Client die echten Flags des Servers, sonst glitte er am Boden weiter
+    private void endGlideHold(String reason, long held)
+    {
+        glideHold = false;
+        int flags = serverFlags & ~FLAG_FALL_FLYING;
+        ByteBuf data = toClient( Ids.SET_ENTITY_DATA );
+        DefinedPacket.writeVarInt( con.getClientEntityId(), data );
+        metaByte( data, 0, flags );
+        data.writeByte( 0xFF );
+        con.getCh().write( data );
+        ownFlags = flags;
+        SeamlessSwitch.info( con, String.format( Locale.ROOT, "Gleiten nicht übernommen (%s) nach %d ms, %d Versuche", reason, held, glideTries ) );
     }
 
     private ByteBuf playerCommand(int action)
